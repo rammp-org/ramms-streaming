@@ -862,7 +862,8 @@ bool FRammsStreamingSinkCompressedFrames::RunTest(const FString& Parameters)
 	TestTrue(TEXT("the overtaken decode lands"), Settle(*Sink));
 	TestTrue(TEXT("and the newer raw frame stays"), Middle(*Sink, 10, 64, 40) == FColor(128, 128, 128, 128));
 
-	// A depth or generic frame shown on the channel is newer than a decode it overtook, too.
+	// A FrameData (or depth) frame on the same channel is another stream, not a newer colour frame: the
+	// JPEG decoding when it arrives is still delivered after it.
 	FRammsStreamSinkTestAccess::Queue(*Sink, ImageFrame(10, Encode(EImageFormat::JPEG, 64, 40, FColor(0, 0, 255)), FisheyeMeta, ERammsStreamCompression::JPEG));
 	FRammsStreamSinkTestAccess::Process(*Sink);
 	FRammsStreamMessage Mono = ImageFrame(10, TArray<uint8>(), TEXT("{\"w\":64,\"h\":40,\"fmt\":\"mono8\"}"));
@@ -871,8 +872,9 @@ bool FRammsStreamingSinkCompressedFrames::RunTest(const FString& Parameters)
 	Mono.Header.PayloadLen = 64 * 40;
 	FRammsStreamSinkTestAccess::Queue(*Sink, Mono);
 	FRammsStreamSinkTestAccess::Process(*Sink);
-	TestTrue(TEXT("the decode overtaken by a FrameData frame lands"), Settle(*Sink));
-	TestEqual(TEXT("and the FrameData frame stays"), Sink->GetLatestPixelFormat(10), PF_G8);
+	TestTrue(TEXT("the decode lands"), Settle(*Sink));
+	TestEqual(TEXT("and is delivered: the channel's latest frame is the JPEG's BGRA8"), Sink->GetLatestPixelFormat(10), PF_B8G8R8A8);
+	TestTrue(TEXT("with its pixels"), Near(Middle(*Sink, 10, 64, 40), FColor(0, 0, 255, 255), 8));
 
 	// A flagged image needs no metadata at all.
 	FRammsStreamSinkTestAccess::Queue(*Sink, ImageFrame(12, Encode(EImageFormat::PNG, 5, 4, FColor(9, 8, 7)), TEXT(""), ERammsStreamCompression::PNG));
@@ -893,7 +895,7 @@ bool FRammsStreamingSinkCompressedFrames::RunTest(const FString& Parameters)
 	FRammsStreamSinkTestAccess::Queue(*Sink, ImageFrame(10, TArray<uint8>({ 0xFF, 0xD8, 0xFF, 0x00 }), FisheyeMeta, ERammsStreamCompression::JPEG));
 	FRammsStreamSinkTestAccess::Process(*Sink);
 	TestTrue(TEXT("the failure lands too"), Settle(*Sink));
-	TestEqual(TEXT("the last good frame stays"), Sink->GetLatestPixelFormat(10), PF_G8);
+	TestTrue(TEXT("the last good frame stays"), Near(Middle(*Sink, 10, 64, 40), FColor(0, 0, 255, 255), 8));
 	return true;
 }
 

@@ -94,8 +94,9 @@ private:
 	TSet<int32>							   DecodingChannels;
 	TMap<int32, FRammsStreamMessage>	   WaitingCompressed;
 	TMap<int32, int32>					   DecodeFailures;
-	/** Frames' order across the two paths: each decode takes the next serial when launched, each raw frame
-	 * shown on a channel too, so a decode that a raw frame overtook is dropped rather than shown over it. */
+	/** ImageData frames' order across the two paths: each decode takes the next serial when launched, each raw
+	 * ImageData frame shown on a channel too, so a decode that a raw frame overtook is dropped rather than shown
+	 * over it. */
 	uint64								   FrameSerial = 0;
 	TMap<int32, uint64>					   LastRawFrameSerial;
 	IImageWrapperModule*				   ImageWrapperModule = nullptr;
@@ -111,7 +112,8 @@ private:
 	/** Make textures of the images the background tasks have finished, and start the next waiting ones. */
 	void DeliverDecodedImages();
 
-	/** A raw frame was just shown on Channel: older compressed frames for it, decoding or waiting, are stale. */
+	/** A raw ImageData frame was just shown on Channel: older compressed frames for it, decoding or waiting,
+	 * are stale. Not called for FrameDepth / FrameData, which are other streams. */
 	void NoteRawFrame(int32 Channel);
 
 	/** Called when the streaming subsystem receives a message. */

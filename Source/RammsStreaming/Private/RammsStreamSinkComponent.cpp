@@ -504,7 +504,6 @@ void URammsStreamSinkComponent::ProcessDepthMessage(
 		UTexture2D* Tex = UpdateDepthTexture16(Channel, Msg.Payload.GetData(), Width, Height);
 		if (Tex)
 		{
-			NoteRawFrame(Channel);
 			OnFrameReceived.Broadcast(Channel, Tex, MetaStr, Msg.Header.MessageType);
 		}
 	}
@@ -524,7 +523,6 @@ void URammsStreamSinkComponent::ProcessDepthMessage(
 		UTexture2D* Tex = UpdateDepthTexture(Channel, Msg.Payload.GetData(), Width, Height);
 		if (Tex)
 		{
-			NoteRawFrame(Channel);
 			OnFrameReceived.Broadcast(Channel, Tex, MetaStr, Msg.Header.MessageType);
 		}
 	}
@@ -652,7 +650,9 @@ void URammsStreamSinkComponent::DeliverDecodedImages()
 void URammsStreamSinkComponent::NoteRawFrame(int32 Channel)
 {
 	// Newer than any compressed frame already decoding (its result is dropped on delivery) or waiting
-	// (dropped now) on this channel.
+	// (dropped now) on this channel. ImageData only: a FrameDepth or FrameData frame on the same channel is
+	// another stream (ProcessPendingFrames keeps each message type's latest frame apart), not a newer
+	// colour frame, so it neither outranks nor drops the channel's JPEGs.
 	LastRawFrameSerial.Add(Channel, ++FrameSerial);
 	WaitingCompressed.Remove(Channel);
 }
@@ -943,7 +943,6 @@ void URammsStreamSinkComponent::ProcessFrameDataMessage(
 		FormatInfo.Format, FormatInfo.bSRGB, bIsMask ? TF_Nearest : TF_Bilinear);
 	if (Tex)
 	{
-		NoteRawFrame(Channel);
 		OnFrameReceived.Broadcast(Channel, Tex, MetaStr, Msg.Header.MessageType);
 	}
 }
