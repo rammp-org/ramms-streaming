@@ -36,6 +36,7 @@ public class RammsStreaming : ModuleRules
 		PrivateDependencyModuleNames.AddRange(
 			new string[]
 			{
+				"ImageWrapper",   // decoding JPEG / PNG IMAGE_DATA frames (RammsStreamImageDecode)
 			}
 			);
 

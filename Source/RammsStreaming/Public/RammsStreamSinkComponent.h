@@ -10,6 +10,8 @@
 #include "RammsStreamSinkComponent.generated.h"
 
 class UTexture2D;
+class IImageWrapperModule;
+struct FRammsSinkDecodeOutbox;
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_FourParams(FOnStreamFrameReceived, int32,
 	ChannelID, UTexture2D*, Texture,
@@ -23,6 +25,13 @@ DECLARE_DYNAMIC_MULTICAST_DELEGATE_FourParams(FOnStreamFrameReceived, int32,
  * Listens for IMAGE_DATA messages on specified channels and converts
  * the pixel data into dynamic textures that can be used with materials,
  * UMG Image widgets, or the RammsCameraProvider system.
+ *
+ * An IMAGE_DATA frame may also carry a JPEG or PNG image (the header's
+ * compression flag, or "fmt": "jpeg" / "png"; see RammsStreamImageDecode.h).
+ * Those are decoded on a background task, one at a time per channel -- a
+ * channel's newest frame waits while its previous one decodes, older waiting
+ * ones are dropped -- and the decoded image becomes the channel's BGRA8
+ * texture on the next tick, with its metadata's "fmt"/"w"/"h" saying so.
  */
 UCLASS(ClassGroup = (RAMMS), meta = (BlueprintSpawnableComponent))
 class RAMMSSTREAMING_API URammsStreamSinkComponent : public UActorComponent
@@ -61,6 +70,8 @@ protected:
 		FActorComponentTickFunction* ThisTickFunction) override;
 
 private:
+	friend struct FRammsStreamSinkTestAccess;
+
 	/** Pending frames to process on game thread (from server's message dispatch).
 	 */
 	FCriticalSection			PendingLock;
@@ -75,6 +86,35 @@ private:
 
 	/** Pixel format per channel. */
 	TMap<int32, EPixelFormat> ChannelPixelFormats;
+
+	/** Compressed frames: the background tasks' finished images (shared with them, so it outlives the
+	 * component), the channels with a decode under way, and each one's newest frame waiting for it.
+	 * The rest is game-thread only. */
+	TSharedPtr<FRammsSinkDecodeOutbox, ESPMode::ThreadSafe> DecodeOutbox;
+	TSet<int32>							   DecodingChannels;
+	TMap<int32, FRammsStreamMessage>	   WaitingCompressed;
+	TMap<int32, int32>					   DecodeFailures;
+	/** ImageData frames' order across the two paths: each decode takes the next serial when launched, each raw
+	 * ImageData frame shown on a channel too, so a decode that a raw frame overtook is dropped rather than shown
+	 * over it. */
+	uint64								   FrameSerial = 0;
+	TMap<int32, uint64>					   LastRawFrameSerial;
+	IImageWrapperModule*				   ImageWrapperModule = nullptr;
+
+	/** Frames handed to the sink (the subsystem's dispatch, or a test), and processing them -- the body of TickComponent. */
+	void QueueFrame(const FRammsStreamMessage& Message);
+	void ProcessPendingFrames();
+
+	/** Start decoding Msg's compressed image, or keep it as the channel's newest waiting frame if one is decoding. */
+	void SubmitCompressedImage(const FRammsStreamMessage& Msg);
+	void LaunchDecode(const FRammsStreamMessage& Msg);
+
+	/** Make textures of the images the background tasks have finished, and start the next waiting ones. */
+	void DeliverDecodedImages();
+
+	/** A raw ImageData frame was just shown on Channel: older compressed frames for it, decoding or waiting,
+	 * are stale. Not called for FrameDepth / FrameData, which are other streams. */
+	void NoteRawFrame(int32 Channel);
 
 	/** Called when the streaming subsystem receives a message. */
 	void OnNativeStreamMessage(int32 ConnectionId,

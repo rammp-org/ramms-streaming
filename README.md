@@ -122,7 +122,7 @@ flowchart LR
 1. **External client** connects to TCP port 30030 and streams RMSS frame messages into UE (sending needs no `Subscribe`; a client that never subscribes is sent no frames back)
 2. **Connection** receive thread parses the RMSS binary protocol and queues complete messages
 3. **Server.Tick()** (called on the game thread) dequeues inbound messages and fires `OnNativeMessageReceived`
-4. **SinkComponent** matches channel IDs, decompresses payloads, and creates/updates `UTexture2D` (BGRA8 for color, R32F for depth, or arbitrary format via `"fmt"` metadata)
+4. **SinkComponent** matches channel IDs, decodes JPEG / PNG images (on background tasks, see "Compressed images" below), and creates/updates `UTexture2D` (BGRA8 for color, R32F for depth, or arbitrary format via `"fmt"` metadata)
 5. **Downstream consumers** (e.g., `URammsStreamCameraBridge` in the RammsUI plugin) receive the texture via `OnFrameReceived` delegate
 
 ### Threading Model
@@ -499,6 +499,28 @@ bridge forwarding a `sensor_msgs/Image` encoding straight through sends it.
 Note that relabelling `bgr8` as `rgb8` is not a workaround: the payload is
 accepted and the image renders with red and blue swapped.
 
+**Compressed images:** an `ImageData` (0x10) frame may carry a JPEG or PNG
+image instead of raw pixels, so a producer that already has its frames as JPEG
+(a ROS `sensor_msgs/CompressedImage` -- the robot's fisheyes publish 1280x800
+JPEG at about 110 KB a frame, against 4 MB of BGRA) can send them as they are.
+A frame is compressed when its header carries the JPEG or PNG compression flag
+(`FLAG_COMPRESSED` with codec 2 or 3 -- what `ramms_tools`'
+`StreamSender.send_image(..., compression=Compression.JPEG)` sets) or when its
+`fmt` is `"jpeg"`, `"jpg"` or `"png"`. `w`/`h` may be left out: the image's own
+size is used.
+
+The image is decoded off the game thread, on a background task
+(`RammsStreamImage::DecodeToBGRA8`, UE's `ImageWrapper`), one at a time per
+channel: a frame that arrives while its channel is still decoding waits, and
+replaces any older one already waiting, so a slow decode drops frames instead
+of falling behind. The decoded image becomes the channel's BGRA8 texture on the
+next tick, broadcast with its metadata's `fmt` rewritten to `"bgra8"` and
+`w`/`h` set to the image's size, like any converted frame; the rest of the
+metadata (`intrinsics`, `transform` ...) passes through unchanged. An image
+that fails to decode leaves the channel's last frame in place and is logged
+(the first failure on a channel, then every 100th). LZ4-compressed `ImageData`
+is not decoded: it is dropped with a warning.
+
 **Depth format support:** `ProcessDepthMessage` supports both `float32`/R32F
 (values in cm) and `16uc1`/G16 (uint16, values in mm). Format is auto-detected
 from the `fmt` metadata field.
@@ -594,6 +616,9 @@ flowchart LR
 
 Compression is encoded in the header `Flags` field (bits 0–2) and can be
 configured globally on the subsystem or per-client via `PreferredCompression`.
+
+Inbound, the sink decodes JPEG and PNG `ImageData` frames (see
+`URammsStreamSinkComponent`, "Compressed images").
 
 ---
 
