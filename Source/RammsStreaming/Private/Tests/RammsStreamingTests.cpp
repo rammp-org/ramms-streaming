@@ -864,14 +864,16 @@ bool FRammsStreamingSinkCompressedFrames::RunTest(const FString& Parameters)
 
 	// A FrameData (or depth) frame on the same channel is another stream, not a newer colour frame: the
 	// JPEG decoding when it arrives is still delivered after it.
+	// Both queued before one Process: the JPEG is sent off to decode, then the FrameData frame is shown, and
+	// the decoded JPEG can only land on a later tick -- so the order is fixed, not up to the decode's speed.
 	FRammsStreamSinkTestAccess::Queue(*Sink, ImageFrame(10, Encode(EImageFormat::JPEG, 64, 40, FColor(0, 0, 255)), FisheyeMeta, ERammsStreamCompression::JPEG));
-	FRammsStreamSinkTestAccess::Process(*Sink);
 	FRammsStreamMessage Mono = ImageFrame(10, TArray<uint8>(), TEXT("{\"w\":64,\"h\":40,\"fmt\":\"mono8\"}"));
 	Mono.Header.MessageType = ERammsStreamMessageType::FrameData;
 	Mono.Payload.Init(200, 64 * 40);
 	Mono.Header.PayloadLen = 64 * 40;
 	FRammsStreamSinkTestAccess::Queue(*Sink, Mono);
 	FRammsStreamSinkTestAccess::Process(*Sink);
+	TestEqual(TEXT("the FrameData frame is shown first"), Sink->GetLatestPixelFormat(10), PF_G8);
 	TestTrue(TEXT("the decode lands"), Settle(*Sink));
 	TestEqual(TEXT("and is delivered: the channel's latest frame is the JPEG's BGRA8"), Sink->GetLatestPixelFormat(10), PF_B8G8R8A8);
 	TestTrue(TEXT("with its pixels"), Near(Middle(*Sink, 10, 64, 40), FColor(0, 0, 255, 255), 8));
