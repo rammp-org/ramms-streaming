@@ -18,6 +18,7 @@ DEFINE_LOG_CATEGORY_STATIC(LogRammsStreamSink, Log, All);
 struct FRammsSinkDecodedImage
 {
 	int32					Channel = 0;
+	uint64					Serial = 0; // when it was launched, against the channel's raw frames
 	ERammsStreamMessageType MessageType = ERammsStreamMessageType::ImageData;
 	FString					MetadataJson;
 	TArray<uint8>			Pixels; // BGRA8
@@ -267,7 +268,14 @@ void URammsStreamSinkComponent::ProcessImageMessage(
 	FString					  MetaStr = Msg.GetMetadataString();
 	TSharedPtr<FJsonObject>	  Meta;
 	TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(MetaStr);
-	if (!FJsonSerializer::Deserialize(Reader, Meta) || !Meta.IsValid())
+	const ERammsStreamCompression Flagged = Msg.Header.GetCompression();
+	if (MetaStr.TrimStartAndEnd().IsEmpty()
+		&& (Flagged == ERammsStreamCompression::JPEG || Flagged == ERammsStreamCompression::PNG))
+	{
+		// Metadata is optional, and a flagged image needs none: its size is its own.
+		Meta = MakeShared<FJsonObject>();
+	}
+	else if (!FJsonSerializer::Deserialize(Reader, Meta) || !Meta.IsValid())
 	{
 		UE_LOG(LogRammsStreamSink, Warning,
 			TEXT("Bad metadata in IMAGE_DATA on channel %d"), Channel);
@@ -349,6 +357,7 @@ void URammsStreamSinkComponent::ProcessImageMessage(
 			FormatInfo.Format, FormatInfo.bSRGB, bIsMask ? TF_Nearest : TF_Bilinear);
 		if (Tex)
 		{
+			NoteRawFrame(Channel);
 			OnFrameReceived.Broadcast(Channel, Tex, MetaStr, Msg.Header.MessageType);
 		}
 		return;
@@ -423,6 +432,7 @@ void URammsStreamSinkComponent::ProcessImageMessage(
 		UpdateTexture(Channel, PixelData, Width, Height);
 	if (Tex)
 	{
+		NoteRawFrame(Channel);
 		OnFrameReceived.Broadcast(Channel, Tex, MetaStr, Msg.Header.MessageType);
 	}
 }
@@ -546,10 +556,11 @@ void URammsStreamSinkComponent::LaunchDecode(const FRammsStreamMessage& Msg)
 	DecodingChannels.Add(Channel);
 
 	UE::Tasks::Launch(UE_SOURCE_LOCATION,
-		[Outbox = DecodeOutbox, Module = ImageWrapperModule, Channel, Type = Msg.Header.MessageType,
+		[Outbox = DecodeOutbox, Module = ImageWrapperModule, Channel, Serial = ++FrameSerial, Type = Msg.Header.MessageType,
 			Payload = Msg.Payload, Meta = Msg.GetMetadataString()]() {
 			FRammsSinkDecodedImage Image;
 			Image.Channel = Channel;
+			Image.Serial = Serial;
 			Image.MessageType = Type;
 			Image.MetadataJson = Meta;
 			if (!RammsStreamImage::DecodeToBGRA8(*Module, Payload.GetData(), Payload.Num(), Image.Pixels, Image.Width, Image.Height, Image.Error))
@@ -575,7 +586,18 @@ void URammsStreamSinkComponent::DeliverDecodedImages()
 	for (FRammsSinkDecodedImage& Image : Done)
 	{
 		DecodingChannels.Remove(Image.Channel);
-		if (!Image.Error.IsEmpty())
+		const uint64* LastRaw = LastRawFrameSerial.Find(Image.Channel);
+		if (ListenChannels.Num() > 0 && !ListenChannels.Contains(Image.Channel))
+		{
+			// The channel was dropped from ListenChannels while this decoded: nothing more for it.
+			WaitingCompressed.Remove(Image.Channel);
+			continue;
+		}
+		if (LastRaw && *LastRaw > Image.Serial)
+		{
+			// A raw frame reached the channel after this one was sent off: it is newer, and stays.
+		}
+		else if (!Image.Error.IsEmpty())
 		{
 			int32& Failures = DecodeFailures.FindOrAdd(Image.Channel);
 			++Failures;
@@ -623,6 +645,14 @@ void URammsStreamSinkComponent::DeliverDecodedImages()
 			LaunchDecode(Msg);
 		}
 	}
+}
+
+void URammsStreamSinkComponent::NoteRawFrame(int32 Channel)
+{
+	// Newer than any compressed frame already decoding (its result is dropped on delivery) or waiting
+	// (dropped now) on this channel.
+	LastRawFrameSerial.Add(Channel, ++FrameSerial);
+	WaitingCompressed.Remove(Channel);
 }
 
 UTexture2D* URammsStreamSinkComponent::UpdateTexture(int32 ChannelID,

@@ -94,6 +94,10 @@ private:
 	TSet<int32>							   DecodingChannels;
 	TMap<int32, FRammsStreamMessage>	   WaitingCompressed;
 	TMap<int32, int32>					   DecodeFailures;
+	/** Frames' order across the two paths: each decode takes the next serial when launched, each raw frame
+	 * shown on a channel too, so a decode that a raw frame overtook is dropped rather than shown over it. */
+	uint64								   FrameSerial = 0;
+	TMap<int32, uint64>					   LastRawFrameSerial;
 	IImageWrapperModule*				   ImageWrapperModule = nullptr;
 
 	/** Frames handed to the sink (the subsystem's dispatch, or a test), and processing them -- the body of TickComponent. */
@@ -106,6 +110,9 @@ private:
 
 	/** Make textures of the images the background tasks have finished, and start the next waiting ones. */
 	void DeliverDecodedImages();
+
+	/** A raw frame was just shown on Channel: older compressed frames for it, decoding or waiting, are stale. */
+	void NoteRawFrame(int32 Channel);
 
 	/** Called when the streaming subsystem receives a message. */
 	void OnNativeStreamMessage(int32 ConnectionId,

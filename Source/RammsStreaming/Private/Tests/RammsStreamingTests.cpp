@@ -841,12 +841,36 @@ bool FRammsStreamingSinkCompressedFrames::RunTest(const FString& Parameters)
 	FRammsStreamSinkTestAccess::Process(*Sink);
 	TestTrue(TEXT("raw frames still go straight through"), Middle(*Sink, 0, 4, 4) == FColor(77, 77, 77, 77));
 
+	// A raw frame that arrives while an older JPEG decodes on its channel stays: the decode, older, is dropped.
+	FRammsStreamSinkTestAccess::Queue(*Sink, ImageFrame(10, Encode(EImageFormat::JPEG, 64, 40, FColor(0, 255, 0)), FisheyeMeta, ERammsStreamCompression::JPEG));
+	FRammsStreamSinkTestAccess::Process(*Sink);
+	TArray<uint8> Grey;
+	Grey.Init(128, 64 * 40 * 4);
+	FRammsStreamSinkTestAccess::Queue(*Sink, ImageFrame(10, Grey, TEXT("{\"w\":64,\"h\":40,\"fmt\":\"bgra8\"}")));
+	FRammsStreamSinkTestAccess::Process(*Sink);
+	TestTrue(TEXT("the overtaken decode lands"), Settle(*Sink));
+	TestTrue(TEXT("and the newer raw frame stays"), Middle(*Sink, 10, 64, 40) == FColor(128, 128, 128, 128));
+
+	// A flagged image needs no metadata at all.
+	FRammsStreamSinkTestAccess::Queue(*Sink, ImageFrame(12, Encode(EImageFormat::PNG, 5, 4, FColor(9, 8, 7)), TEXT(""), ERammsStreamCompression::PNG));
+	FRammsStreamSinkTestAccess::Process(*Sink);
+	TestTrue(TEXT("the bare PNG lands"), Settle(*Sink));
+	TestTrue(TEXT("at its own size"), Middle(*Sink, 12, 5, 4) == FColor(9, 8, 7, 255));
+
+	// A channel dropped from ListenChannels while it decodes gets nothing more.
+	FRammsStreamSinkTestAccess::Queue(*Sink, ImageFrame(13, Encode(EImageFormat::PNG, 5, 4, FColor(1, 1, 1)), TEXT("{\"fmt\":\"png\"}")));
+	FRammsStreamSinkTestAccess::Process(*Sink);
+	Sink->ListenChannels = { 10 };
+	TestTrue(TEXT("the dropped channel's decode lands"), Settle(*Sink));
+	TestTrue(TEXT("and is not shown"), Sink->GetLatestTexture(13) == nullptr);
+	Sink->ListenChannels.Reset();
+
 	// A broken JPEG leaves the channel's last good frame and frees it for the next.
 	AddExpectedError(TEXT("Compressed IMAGE_DATA on channel 10 not shown"), EAutomationExpectedErrorFlags::Contains, 1);
 	FRammsStreamSinkTestAccess::Queue(*Sink, ImageFrame(10, TArray<uint8>({ 0xFF, 0xD8, 0xFF, 0x00 }), FisheyeMeta, ERammsStreamCompression::JPEG));
 	FRammsStreamSinkTestAccess::Process(*Sink);
 	TestTrue(TEXT("the failure lands too"), Settle(*Sink));
-	TestTrue(TEXT("the last good frame stays"), Near(Middle(*Sink, 10, 64, 40), FColor(255, 0, 255, 255), 8));
+	TestTrue(TEXT("the last good frame stays"), Middle(*Sink, 10, 64, 40) == FColor(128, 128, 128, 128));
 	return true;
 }
 
