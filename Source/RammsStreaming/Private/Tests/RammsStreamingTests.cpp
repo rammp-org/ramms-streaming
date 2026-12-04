@@ -11,9 +11,14 @@
 #include "HAL/PlatformProcess.h"
 #include "Interfaces/IPv4/IPv4Endpoint.h"
 #include "IPAddress.h"
+#include "IImageWrapper.h"
+#include "IImageWrapperModule.h"
 #include "Misc/AutomationTest.h"
+#include "Modules/ModuleManager.h"
 #include "RammsCameraStreams.h"
 #include "RammsStreamConnection.h"
+#include "RammsStreamImageDecode.h"
+#include "RammsStreamSinkComponent.h"
 #include "RammsStreamProtocol.h"
 #include "RammsStreamServer.h"
 #include "RammsStreamSourceComponent.h"
@@ -663,6 +668,185 @@ bool FRammsStreamingSourceStreamName::RunTest(const FString& Parameters)
 	TestEqual(TEXT("an exact filter (one camera) streams under StreamName"), Source->GetStreamNameFor(Camera), FString(TEXT("front")));
 	Source->StreamName.Reset();
 	TestEqual(TEXT("no StreamName: the component name"), Source->GetStreamNameFor(Camera), FString(TEXT("front_wide")));
+	return true;
+}
+
+/** The sink's frame queue and tick, for the tests below (a sink outside a world gets no ticks of its own). */
+struct FRammsStreamSinkTestAccess
+{
+	static void Queue(URammsStreamSinkComponent& Sink, const FRammsStreamMessage& Msg) { Sink.QueueFrame(Msg); }
+	static void Process(URammsStreamSinkComponent& Sink) { Sink.ProcessPendingFrames(); }
+	static bool Busy(const URammsStreamSinkComponent& Sink) { return Sink.DecodingChannels.Num() > 0 || Sink.WaitingCompressed.Num() > 0; }
+};
+
+namespace RammsStreamingDecodeTests
+{
+	IImageWrapperModule& ImageWrapper()
+	{
+		return FModuleManager::LoadModuleChecked<IImageWrapperModule>(FName(TEXT("ImageWrapper")));
+	}
+
+	/** A Width x Height image of one colour, compressed as Format. */
+	TArray<uint8> Encode(EImageFormat Format, int32 Width, int32 Height, FColor Color)
+	{
+		TArray<FColor> Pixels;
+		Pixels.Init(Color, Width * Height);
+		const TSharedPtr<IImageWrapper> Wrapper = ImageWrapper().CreateImageWrapper(Format);
+		Wrapper->SetRaw(Pixels.GetData(), Pixels.Num() * sizeof(FColor), Width, Height, ERGBFormat::BGRA, 8);
+		const TArray64<uint8> Compressed = Wrapper->GetCompressed(Format == EImageFormat::JPEG ? 95 : 0);
+		return TArray<uint8>(Compressed.GetData(), static_cast<int32>(Compressed.Num()));
+	}
+
+	FRammsStreamMessage ImageFrame(uint16 Channel, const TArray<uint8>& Payload, const FString& Metadata,
+		ERammsStreamCompression Flag = ERammsStreamCompression::None)
+	{
+		FRammsStreamMessage Msg;
+		Msg.Header.MessageType = ERammsStreamMessageType::ImageData;
+		Msg.Header.ChannelID = Channel;
+		Msg.Header.SetCompression(Flag);
+		Msg.Payload = Payload;
+		Msg.Header.PayloadLen = static_cast<uint32>(Payload.Num());
+		Msg.SetMetadataString(Metadata);
+		return Msg;
+	}
+
+	/** The colour at the middle of a channel's latest BGRA8 frame (black when it has none). */
+	FColor Middle(const URammsStreamSinkComponent& Sink, int32 Channel, int32 Width, int32 Height)
+	{
+		TArray<uint8> Raw;
+		if (!Sink.GetLatestRawData(Channel, Raw) || Raw.Num() != Width * Height * 4)
+		{
+			return FColor(0, 0, 0, 0);
+		}
+		const int32 At = ((Height / 2) * Width + Width / 2) * 4;
+		return FColor(Raw[At + 2], Raw[At + 1], Raw[At + 0], Raw[At + 3]);
+	}
+
+	bool Near(const FColor& A, const FColor& B, int32 Tolerance)
+	{
+		return FMath::Abs(A.R - B.R) <= Tolerance && FMath::Abs(A.G - B.G) <= Tolerance && FMath::Abs(A.B - B.B) <= Tolerance
+			&& A.A == B.A;
+	}
+
+	/** Ticks the sink until its decodes have all landed, or 10 s pass. */
+	bool Settle(URammsStreamSinkComponent& Sink)
+	{
+		const double Deadline = FPlatformTime::Seconds() + 10.0;
+		do
+		{
+			FRammsStreamSinkTestAccess::Process(Sink);
+			if (!FRammsStreamSinkTestAccess::Busy(Sink))
+			{
+				return true;
+			}
+			FPlatformProcess::Sleep(0.005f);
+		}
+		while (FPlatformTime::Seconds() < Deadline);
+		return false;
+	}
+} // namespace RammsStreamingDecodeTests
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsStreamingDecodeImages, "Ramms.Streaming.Sink.DecodeJpegAndPng",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsStreamingDecodeImages::RunTest(const FString& Parameters)
+{
+	using namespace RammsStreamingDecodeTests;
+
+	// JPEG: a flat colour survives within a few levels, in B, G, R, A order, alpha opaque.
+	const TArray<uint8> Jpeg = Encode(EImageFormat::JPEG, 64, 40, FColor(250, 20, 10));
+	TArray<uint8>		Pixels;
+	int32				Width = 0, Height = 0;
+	FString				Error;
+	TestTrue(TEXT("a JPEG decodes"), RammsStreamImage::DecodeToBGRA8(ImageWrapper(), Jpeg.GetData(), Jpeg.Num(), Pixels, Width, Height, Error));
+	TestEqual(TEXT("its width"), Width, 64);
+	TestEqual(TEXT("its height"), Height, 40);
+	TestEqual(TEXT("BGRA8, packed"), Pixels.Num(), 64 * 40 * 4);
+	if (Pixels.Num() == 64 * 40 * 4)
+	{
+		const int32 At = (20 * 64 + 32) * 4;
+		TestTrue(TEXT("red where it was red"), Near(FColor(Pixels[At + 2], Pixels[At + 1], Pixels[At], Pixels[At + 3]), FColor(250, 20, 10, 255), 8));
+	}
+
+	// PNG: exact.
+	const TArray<uint8> Png = Encode(EImageFormat::PNG, 3, 2, FColor(1, 2, 3, 255));
+	TestTrue(TEXT("a PNG decodes"), RammsStreamImage::DecodeToBGRA8(ImageWrapper(), Png.GetData(), Png.Num(), Pixels, Width, Height, Error));
+	TestTrue(TEXT("exactly"), Width == 3 && Height == 2 && Pixels.Num() == 24 && Pixels[0] == 3 && Pixels[1] == 2 && Pixels[2] == 1 && Pixels[3] == 255);
+
+	// Anything else is refused, and says why.
+	const uint8 Junk[] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+	TestFalse(TEXT("junk is not an image"), RammsStreamImage::DecodeToBGRA8(ImageWrapper(), Junk, sizeof(Junk), Pixels, Width, Height, Error));
+	TestTrue(TEXT("and the error says so"), Error.Contains(TEXT("not a JPEG or PNG")));
+	TestFalse(TEXT("nothing is not an image"), RammsStreamImage::DecodeToBGRA8(ImageWrapper(), nullptr, 0, Pixels, Width, Height, Error));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsStreamingImageCompression, "Ramms.Streaming.Sink.CompressionFromHeaderOrFmt",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsStreamingImageCompression::RunTest(const FString& Parameters)
+{
+	using namespace RammsStreamingDecodeTests;
+	const TArray<uint8> None;
+	TestEqual(TEXT("raw pixels"), RammsStreamImage::GetImageCompression(ImageFrame(0, None, TEXT("{}")), TEXT("bgr8")), ERammsStreamCompression::None);
+	TestEqual(TEXT("the JPEG flag"), RammsStreamImage::GetImageCompression(ImageFrame(0, None, TEXT("{}"), ERammsStreamCompression::JPEG), TEXT("bgra8")),
+		ERammsStreamCompression::JPEG);
+	TestEqual(TEXT("the PNG flag"), RammsStreamImage::GetImageCompression(ImageFrame(0, None, TEXT("{}"), ERammsStreamCompression::PNG), TEXT("")),
+		ERammsStreamCompression::PNG);
+	TestEqual(TEXT("fmt jpeg"), RammsStreamImage::GetImageCompression(ImageFrame(0, None, TEXT("{}")), TEXT("jpeg")), ERammsStreamCompression::JPEG);
+	TestEqual(TEXT("fmt jpg"), RammsStreamImage::GetImageCompression(ImageFrame(0, None, TEXT("{}")), TEXT("jpg")), ERammsStreamCompression::JPEG);
+	TestEqual(TEXT("fmt png"), RammsStreamImage::GetImageCompression(ImageFrame(0, None, TEXT("{}")), TEXT("png")), ERammsStreamCompression::PNG);
+	TestEqual(TEXT("the LZ4 flag is reported, not taken for an image"),
+		RammsStreamImage::GetImageCompression(ImageFrame(0, None, TEXT("{}"), ERammsStreamCompression::LZ4), TEXT("bgra8")), ERammsStreamCompression::LZ4);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsStreamingSinkCompressedFrames, "Ramms.Streaming.Sink.CompressedFramesBecomeTextures",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsStreamingSinkCompressedFrames::RunTest(const FString& Parameters)
+{
+	using namespace RammsStreamingDecodeTests;
+	URammsStreamSinkComponent* Sink = NewObject<URammsStreamSinkComponent>(GetTransientPackage());
+
+	// A JPEG flagged in the header, as ramms_tools' send_image(compression=JPEG) sends it: decoded off the
+	// game thread, then the channel's BGRA8 texture at the image's size.
+	const FString FisheyeMeta = TEXT("{\"w\":64,\"h\":40,\"fmt\":\"jpeg\",\"stream_id\":\"camera/fisheye_front_left/color\",")
+								TEXT("\"intrinsics\":{\"fx\":24.2,\"fy\":24.2,\"cx\":31.5,\"cy\":19.5,\"distortion_model\":\"equidistant\",\"d\":[0.03,-0.03,0.003,0]}}");
+	FRammsStreamSinkTestAccess::Queue(*Sink, ImageFrame(10, Encode(EImageFormat::JPEG, 64, 40, FColor(250, 20, 10)), FisheyeMeta, ERammsStreamCompression::JPEG));
+	FRammsStreamSinkTestAccess::Process(*Sink);
+	TestTrue(TEXT("the decode lands"), Settle(*Sink));
+	UTexture2D* Texture = Sink->GetLatestTexture(10);
+	TestTrue(TEXT("a texture of the image's size"), Texture && Texture->GetSizeX() == 64 && Texture->GetSizeY() == 40);
+	TestEqual(TEXT("in BGRA8"), Sink->GetLatestPixelFormat(10), PF_B8G8R8A8);
+	TestTrue(TEXT("with the image's pixels"), Near(Middle(*Sink, 10, 64, 40), FColor(250, 20, 10, 255), 8));
+
+	// A PNG named only by its fmt, with no w/h at all.
+	FRammsStreamSinkTestAccess::Queue(*Sink, ImageFrame(11, Encode(EImageFormat::PNG, 8, 6, FColor(5, 200, 90)), TEXT("{\"fmt\":\"png\"}")));
+	FRammsStreamSinkTestAccess::Process(*Sink);
+	TestTrue(TEXT("the PNG lands"), Settle(*Sink));
+	TestTrue(TEXT("its own size, exactly"), Middle(*Sink, 11, 8, 6) == FColor(5, 200, 90, 255));
+
+	// Frames that arrive while a channel decodes: the newest one wins, and the channel ends on it.
+	const FColor Colors[] = { FColor(0, 255, 0), FColor(0, 0, 255), FColor(255, 255, 255), FColor(255, 0, 255) };
+	for (const FColor& Color : Colors)
+	{
+		FRammsStreamSinkTestAccess::Queue(*Sink, ImageFrame(10, Encode(EImageFormat::JPEG, 64, 40, Color), FisheyeMeta, ERammsStreamCompression::JPEG));
+		FRammsStreamSinkTestAccess::Process(*Sink);
+	}
+	TestTrue(TEXT("the burst lands"), Settle(*Sink));
+	TestTrue(TEXT("on the newest frame"), Near(Middle(*Sink, 10, 64, 40), FColor(255, 0, 255, 255), 8));
+
+	// A raw frame on another channel is untouched by any of it: a texture on the same tick.
+	TArray<uint8> Bgra;
+	Bgra.Init(77, 4 * 4 * 4);
+	FRammsStreamSinkTestAccess::Queue(*Sink, ImageFrame(0, Bgra, TEXT("{\"w\":4,\"h\":4,\"fmt\":\"bgra8\"}")));
+	FRammsStreamSinkTestAccess::Process(*Sink);
+	TestTrue(TEXT("raw frames still go straight through"), Middle(*Sink, 0, 4, 4) == FColor(77, 77, 77, 77));
+
+	// A broken JPEG leaves the channel's last good frame and frees it for the next.
+	AddExpectedError(TEXT("Compressed IMAGE_DATA on channel 10 not shown"), EAutomationExpectedErrorFlags::Contains, 1);
+	FRammsStreamSinkTestAccess::Queue(*Sink, ImageFrame(10, TArray<uint8>({ 0xFF, 0xD8, 0xFF, 0x00 }), FisheyeMeta, ERammsStreamCompression::JPEG));
+	FRammsStreamSinkTestAccess::Process(*Sink);
+	TestTrue(TEXT("the failure lands too"), Settle(*Sink));
+	TestTrue(TEXT("the last good frame stays"), Near(Middle(*Sink, 10, 64, 40), FColor(255, 0, 255, 255), 8));
 	return true;
 }
 

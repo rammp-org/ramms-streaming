@@ -4,11 +4,35 @@
 #include "Dom/JsonObject.h"
 #include "Engine/GameInstance.h"
 #include "Engine/Texture2D.h"
+#include "IImageWrapperModule.h"
+#include "Modules/ModuleManager.h"
+#include "RammsStreamImageDecode.h"
 #include "RammsStreamServer.h"
 #include "RammsStreamingSubsystem.h"
 #include "Serialization/JsonSerializer.h"
+#include "Tasks/Task.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogRammsStreamSink, Log, All);
+
+/** A compressed frame's image, decoded on a background task. */
+struct FRammsSinkDecodedImage
+{
+	int32					Channel = 0;
+	ERammsStreamMessageType MessageType = ERammsStreamMessageType::ImageData;
+	FString					MetadataJson;
+	TArray<uint8>			Pixels; // BGRA8
+	int32					Width = 0;
+	int32					Height = 0;
+	FString					Error; // set when decoding failed
+};
+
+/** Where the background tasks leave their images for the game thread. Shared with the tasks, so a task that
+ * finishes after its component is gone still has somewhere to put its result. */
+struct FRammsSinkDecodeOutbox
+{
+	FCriticalSection			   Lock;
+	TArray<FRammsSinkDecodedImage> Done;
+};
 
 // --- Format resolution (used by ProcessImageMessage and ProcessFrameDataMessage) ---
 
@@ -141,8 +165,13 @@ void URammsStreamSinkComponent::OnNativeStreamMessage(
 		static_cast<uint8>(Msg.Header.MessageType), Msg.Header.PayloadLen);
 
 	// Queue for processing in TickComponent
+	QueueFrame(Msg);
+}
+
+void URammsStreamSinkComponent::QueueFrame(const FRammsStreamMessage& Message)
+{
 	FScopeLock Lock(&PendingLock);
-	PendingFrames.Add(Msg);
+	PendingFrames.Add(Message);
 }
 
 void URammsStreamSinkComponent::TickComponent(
@@ -150,6 +179,13 @@ void URammsStreamSinkComponent::TickComponent(
 	FActorComponentTickFunction* ThisTickFunction)
 {
 	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
+	ProcessPendingFrames();
+}
+
+void URammsStreamSinkComponent::ProcessPendingFrames()
+{
+	// Images decoded since the last tick first: they are older than anything queued now.
+	DeliverDecodedImages();
 
 	// Process pending frames queued by OnNativeStreamMessage
 	TArray<FRammsStreamMessage> ToProcess;
@@ -238,10 +274,31 @@ void URammsStreamSinkComponent::ProcessImageMessage(
 		return;
 	}
 
-	const int32 Width = static_cast<int32>(Meta->GetNumberField(TEXT("w")));
-	const int32 Height = static_cast<int32>(Meta->GetNumberField(TEXT("h")));
-	FString		Fmt = Meta->GetStringField(TEXT("fmt"));
+	FString Fmt;
+	Meta->TryGetStringField(TEXT("fmt"), Fmt);
 	Fmt.ToLowerInline();
+
+	// A JPEG / PNG image: decoded off the game thread, delivered on a later tick (DeliverDecodedImages).
+	switch (RammsStreamImage::GetImageCompression(Msg, Fmt))
+	{
+		case ERammsStreamCompression::None:
+			break;
+		case ERammsStreamCompression::JPEG:
+		case ERammsStreamCompression::PNG:
+			SubmitCompressedImage(Msg);
+			return;
+		default:
+			UE_LOG(LogRammsStreamSink, Warning,
+				TEXT("IMAGE_DATA on channel %d is LZ4-compressed, which the sink does not decode; dropped"), Channel);
+			return;
+	}
+
+	double WidthField = 0.0;
+	double HeightField = 0.0;
+	Meta->TryGetNumberField(TEXT("w"), WidthField);
+	Meta->TryGetNumberField(TEXT("h"), HeightField);
+	const int32 Width = static_cast<int32>(WidthField);
+	const int32 Height = static_cast<int32>(HeightField);
 
 	if (Width <= 0 || Height <= 0)
 	{
@@ -457,6 +514,113 @@ void URammsStreamSinkComponent::ProcessDepthMessage(
 		if (Tex)
 		{
 			OnFrameReceived.Broadcast(Channel, Tex, MetaStr, Msg.Header.MessageType);
+		}
+	}
+}
+
+void URammsStreamSinkComponent::SubmitCompressedImage(const FRammsStreamMessage& Msg)
+{
+	const int32 Channel = static_cast<int32>(Msg.Header.ChannelID);
+	if (DecodingChannels.Contains(Channel))
+	{
+		// One decode at a time per channel: this frame waits for it, replacing any older one waiting --
+		// a slow decode drops frames rather than falling ever further behind.
+		WaitingCompressed.Add(Channel, Msg);
+		return;
+	}
+	LaunchDecode(Msg);
+}
+
+void URammsStreamSinkComponent::LaunchDecode(const FRammsStreamMessage& Msg)
+{
+	if (!ImageWrapperModule)
+	{
+		// Loaded here, on the game thread, so the tasks never have to.
+		ImageWrapperModule = &FModuleManager::LoadModuleChecked<IImageWrapperModule>(FName(TEXT("ImageWrapper")));
+	}
+	if (!DecodeOutbox.IsValid())
+	{
+		DecodeOutbox = MakeShared<FRammsSinkDecodeOutbox, ESPMode::ThreadSafe>();
+	}
+	const int32 Channel = static_cast<int32>(Msg.Header.ChannelID);
+	DecodingChannels.Add(Channel);
+
+	UE::Tasks::Launch(UE_SOURCE_LOCATION,
+		[Outbox = DecodeOutbox, Module = ImageWrapperModule, Channel, Type = Msg.Header.MessageType,
+			Payload = Msg.Payload, Meta = Msg.GetMetadataString()]() {
+			FRammsSinkDecodedImage Image;
+			Image.Channel = Channel;
+			Image.MessageType = Type;
+			Image.MetadataJson = Meta;
+			if (!RammsStreamImage::DecodeToBGRA8(*Module, Payload.GetData(), Payload.Num(), Image.Pixels, Image.Width, Image.Height, Image.Error))
+			{
+				Image.Pixels.Empty();
+			}
+			FScopeLock Lock(&Outbox->Lock);
+			Outbox->Done.Add(MoveTemp(Image));
+		});
+}
+
+void URammsStreamSinkComponent::DeliverDecodedImages()
+{
+	if (!DecodeOutbox.IsValid())
+	{
+		return;
+	}
+	TArray<FRammsSinkDecodedImage> Done;
+	{
+		FScopeLock Lock(&DecodeOutbox->Lock);
+		Swap(Done, DecodeOutbox->Done);
+	}
+	for (FRammsSinkDecodedImage& Image : Done)
+	{
+		DecodingChannels.Remove(Image.Channel);
+		if (!Image.Error.IsEmpty())
+		{
+			int32& Failures = DecodeFailures.FindOrAdd(Image.Channel);
+			++Failures;
+			if (Failures == 1 || Failures % 100 == 0)
+			{
+				UE_LOG(LogRammsStreamSink, Warning, TEXT("Compressed IMAGE_DATA on channel %d not shown: %s (failure #%d)"),
+					Image.Channel, *Image.Error, Failures);
+			}
+		}
+		else
+		{
+			// The texture is BGRA8 at the image's own size: the metadata says so, whatever the producer wrote.
+			TSharedPtr<FJsonObject>	  Meta;
+			TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(Image.MetadataJson);
+			if (!FJsonSerializer::Deserialize(Reader, Meta) || !Meta.IsValid())
+			{
+				Meta = MakeShared<FJsonObject>();
+			}
+			double SentWidth = 0.0;
+			double SentHeight = 0.0;
+			if (Meta->TryGetNumberField(TEXT("w"), SentWidth) && Meta->TryGetNumberField(TEXT("h"), SentHeight)
+				&& (static_cast<int32>(SentWidth) != Image.Width || static_cast<int32>(SentHeight) != Image.Height))
+			{
+				UE_LOG(LogRammsStreamSink, Verbose, TEXT("Channel %d: metadata says %dx%d, the image is %dx%d; using the image's"),
+					Image.Channel, static_cast<int32>(SentWidth), static_cast<int32>(SentHeight), Image.Width, Image.Height);
+			}
+			Meta->SetStringField(TEXT("fmt"), TEXT("bgra8"));
+			Meta->SetNumberField(TEXT("w"), Image.Width);
+			Meta->SetNumberField(TEXT("h"), Image.Height);
+			FString					  MetaStr;
+			TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&MetaStr, 0);
+			FJsonSerializer::Serialize(Meta.ToSharedRef(), Writer);
+
+			if (UTexture2D* Tex = UpdateTexture(Image.Channel, Image.Pixels.GetData(), Image.Width, Image.Height))
+			{
+				OnFrameReceived.Broadcast(Image.Channel, Tex, MetaStr, Image.MessageType);
+			}
+		}
+
+		// The channel's newest frame that waited for this one.
+		if (FRammsStreamMessage* Next = WaitingCompressed.Find(Image.Channel))
+		{
+			const FRammsStreamMessage Msg = MoveTemp(*Next);
+			WaitingCompressed.Remove(Image.Channel);
+			LaunchDecode(Msg);
 		}
 	}
 }
