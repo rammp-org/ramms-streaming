@@ -49,9 +49,17 @@ namespace RammsStreamImage
 		const int64 Width = Wrapper->GetWidth();
 		const int64 Height = Wrapper->GetHeight();
 		const int64 Bytes = Width * Height * 4;
-		if (Width <= 0 || Height <= 0 || Bytes > MAX_int32)
+		if (Width <= 0 || Height <= 0)
 		{
 			OutError = FString::Printf(TEXT("unusable image size %lldx%lld"), Width, Height);
+			return false;
+		}
+		// Checked from the header, before anything is decoded: a small, highly compressible image can
+		// claim a size whose pixels would exhaust memory.
+		if (Width > MaxDecodedSide || Height > MaxDecodedSide || Width * Height > MaxDecodedPixels)
+		{
+			OutError = FString::Printf(TEXT("a %lldx%lld image is larger than the sink decodes (%d a side, %d pixels)"),
+				Width, Height, MaxDecodedSide, MaxDecodedPixels);
 			return false;
 		}
 		TArray64<uint8> Raw;

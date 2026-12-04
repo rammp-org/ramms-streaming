@@ -23,6 +23,12 @@ class IImageWrapperModule;
  */
 namespace RammsStreamImage
 {
+	/** The largest image DecodeToBGRA8 decodes: 8192 pixels a side and 4096 x 4096 pixels in all (64 MB of
+	 * BGRA). Checked from the image's header before decoding, so a small but highly compressible payload
+	 * cannot claim gigabytes. A camera frame is far below it (the fisheyes' full sensor is 1920x1200). */
+	constexpr int32 MaxDecodedSide = 8192;
+	constexpr int32 MaxDecodedPixels = 4096 * 4096;
+
 	/** How Msg's image payload is compressed: the header's compression flag, else the lowercase metadata "fmt"
 	 * ("jpeg"/"jpg" -> JPEG, "png" -> PNG); None for raw pixels. LZ4 is reported as such (not decoded here). */
 	RAMMSSTREAMING_API ERammsStreamCompression GetImageCompression(const FRammsStreamMessage& Msg, const FString& FmtLower);
@@ -30,7 +36,7 @@ namespace RammsStreamImage
 	/**
 	 * Decodes a JPEG or PNG image to tightly packed BGRA8 (Width * Height * 4 bytes, alpha 255 for JPEG).
 	 * Safe on any thread, given the ImageWrapper module loaded beforehand (on the game thread).
-	 * Returns false, with OutError saying why, for anything else or a corrupt image.
+	 * Returns false, with OutError saying why, for anything else, a corrupt image, or one over the limits above.
 	 */
 	RAMMSSTREAMING_API bool DecodeToBGRA8(IImageWrapperModule& ImageWrapper, const uint8* Data, int64 Size,
 		TArray<uint8>& OutBGRA, int32& OutWidth, int32& OutHeight, FString& OutError);

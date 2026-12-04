@@ -777,6 +777,17 @@ bool FRammsStreamingDecodeImages::RunTest(const FString& Parameters)
 	TestFalse(TEXT("junk is not an image"), RammsStreamImage::DecodeToBGRA8(ImageWrapper(), Junk, sizeof(Junk), Pixels, Width, Height, Error));
 	TestTrue(TEXT("and the error says so"), Error.Contains(TEXT("not a JPEG or PNG")));
 	TestFalse(TEXT("nothing is not an image"), RammsStreamImage::DecodeToBGRA8(ImageWrapper(), nullptr, 0, Pixels, Width, Height, Error));
+
+	// An image whose header claims more pixels than the sink decodes is refused before decoding: a PNG of
+	// one flat colour compresses a 16-megapixel-plus frame into a few kilobytes.
+	const TArray<uint8> Huge = Encode(EImageFormat::PNG, 4097, 4096, FColor(0, 0, 0));
+	TestTrue(TEXT("the oversized PNG is small"), Huge.Num() < 1024 * 1024);
+	TestFalse(TEXT("an oversized image is refused"), RammsStreamImage::DecodeToBGRA8(ImageWrapper(), Huge.GetData(), Huge.Num(), Pixels, Width, Height, Error));
+	TestTrue(TEXT("and says why"), Error.Contains(TEXT("larger than the sink decodes")));
+	const TArray<uint8> Tall = Encode(EImageFormat::PNG, 2, 8193, FColor(0, 0, 0));
+	TestFalse(TEXT("so is one too tall"), RammsStreamImage::DecodeToBGRA8(ImageWrapper(), Tall.GetData(), Tall.Num(), Pixels, Width, Height, Error));
+	const TArray<uint8> Fisheye = Encode(EImageFormat::JPEG, 1920, 1200, FColor(40, 50, 60));
+	TestTrue(TEXT("a full-sensor fisheye frame is not"), RammsStreamImage::DecodeToBGRA8(ImageWrapper(), Fisheye.GetData(), Fisheye.Num(), Pixels, Width, Height, Error));
 	return true;
 }
 
@@ -851,6 +862,18 @@ bool FRammsStreamingSinkCompressedFrames::RunTest(const FString& Parameters)
 	TestTrue(TEXT("the overtaken decode lands"), Settle(*Sink));
 	TestTrue(TEXT("and the newer raw frame stays"), Middle(*Sink, 10, 64, 40) == FColor(128, 128, 128, 128));
 
+	// A depth or generic frame shown on the channel is newer than a decode it overtook, too.
+	FRammsStreamSinkTestAccess::Queue(*Sink, ImageFrame(10, Encode(EImageFormat::JPEG, 64, 40, FColor(0, 0, 255)), FisheyeMeta, ERammsStreamCompression::JPEG));
+	FRammsStreamSinkTestAccess::Process(*Sink);
+	FRammsStreamMessage Mono = ImageFrame(10, TArray<uint8>(), TEXT("{\"w\":64,\"h\":40,\"fmt\":\"mono8\"}"));
+	Mono.Header.MessageType = ERammsStreamMessageType::FrameData;
+	Mono.Payload.Init(200, 64 * 40);
+	Mono.Header.PayloadLen = 64 * 40;
+	FRammsStreamSinkTestAccess::Queue(*Sink, Mono);
+	FRammsStreamSinkTestAccess::Process(*Sink);
+	TestTrue(TEXT("the decode overtaken by a FrameData frame lands"), Settle(*Sink));
+	TestEqual(TEXT("and the FrameData frame stays"), Sink->GetLatestPixelFormat(10), PF_G8);
+
 	// A flagged image needs no metadata at all.
 	FRammsStreamSinkTestAccess::Queue(*Sink, ImageFrame(12, Encode(EImageFormat::PNG, 5, 4, FColor(9, 8, 7)), TEXT(""), ERammsStreamCompression::PNG));
 	FRammsStreamSinkTestAccess::Process(*Sink);
@@ -870,7 +893,7 @@ bool FRammsStreamingSinkCompressedFrames::RunTest(const FString& Parameters)
 	FRammsStreamSinkTestAccess::Queue(*Sink, ImageFrame(10, TArray<uint8>({ 0xFF, 0xD8, 0xFF, 0x00 }), FisheyeMeta, ERammsStreamCompression::JPEG));
 	FRammsStreamSinkTestAccess::Process(*Sink);
 	TestTrue(TEXT("the failure lands too"), Settle(*Sink));
-	TestTrue(TEXT("the last good frame stays"), Middle(*Sink, 10, 64, 40) == FColor(128, 128, 128, 128));
+	TestEqual(TEXT("the last good frame stays"), Sink->GetLatestPixelFormat(10), PF_G8);
 	return true;
 }
 

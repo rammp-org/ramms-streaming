@@ -504,6 +504,7 @@ void URammsStreamSinkComponent::ProcessDepthMessage(
 		UTexture2D* Tex = UpdateDepthTexture16(Channel, Msg.Payload.GetData(), Width, Height);
 		if (Tex)
 		{
+			NoteRawFrame(Channel);
 			OnFrameReceived.Broadcast(Channel, Tex, MetaStr, Msg.Header.MessageType);
 		}
 	}
@@ -523,6 +524,7 @@ void URammsStreamSinkComponent::ProcessDepthMessage(
 		UTexture2D* Tex = UpdateDepthTexture(Channel, Msg.Payload.GetData(), Width, Height);
 		if (Tex)
 		{
+			NoteRawFrame(Channel);
 			OnFrameReceived.Broadcast(Channel, Tex, MetaStr, Msg.Header.MessageType);
 		}
 	}
@@ -941,6 +943,7 @@ void URammsStreamSinkComponent::ProcessFrameDataMessage(
 		FormatInfo.Format, FormatInfo.bSRGB, bIsMask ? TF_Nearest : TF_Bilinear);
 	if (Tex)
 	{
+		NoteRawFrame(Channel);
 		OnFrameReceived.Broadcast(Channel, Tex, MetaStr, Msg.Header.MessageType);
 	}
 }
