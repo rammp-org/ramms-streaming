@@ -306,6 +306,42 @@ Fields are optional and vary by message type. The `"format"` field is used by
 extrinsics are forwarded from the CameraCapture subsystem by the source
 component.
 
+#### Camera lens
+
+`"intrinsics"` describes a pinhole camera by default: `fx`, `fy`, `cx`, `cy`
+in pixels. A camera whose image is not a pinhole one adds its lens model and
+coefficients, in ROS `CameraInfo` terms, so a sender forwarding a
+`CameraInfo` sends its `distortion_model` and `d` as they are:
+
+```json
+"intrinsics": {
+  "fx": 484.67, "fy": 484.67, "cx": 639.83, "cy": 399.83,
+  "distortion_model": "equidistant",
+  "d": [0.031329, -0.027551, 0.0027694, 0.0]
+}
+```
+
+| `distortion_model` | `d` | A ray θ off the optical axis lands |
+|---|---|---|
+| absent or `pinhole` | none | `f tan θ` from the principal point |
+| `plumb_bob` | k1 k2 p1 p2 k3 | the pinhole point, with Brown-Conrady radial and tangential distortion (OpenCV `projectPoints`) |
+| `rational_polynomial` | k1 k2 p1 p2 k3 k4 k5 k6 | the same, with the rational radial term |
+| `equidistant` (also `fisheye`, `kannala_brandt`) | k1 k2 k3 k4 | `f θd`, `θd = θ (1 + k1 θ² + k2 θ⁴ + k3 θ⁶ + k4 θ⁸)`, with θ the angle from the optical axis |
+
+The fisheye polynomial is OpenCV's, and agrees with `cv::fisheye::projectPoints`
+for every ray in front of the camera. They part past 90°: RammsUI takes θ as
+the angle from the optical axis (`atan2(r, z)`), so a lens that sees beside
+and behind its own plane is drawn there, while OpenCV takes `atan(r / z)`,
+which folds such a ray into the front. A receiver using OpenCV's projection
+should not assume it covers that range.
+
+RammsStreaming carries the metadata as it is. RammsUI reads the lens and
+projects through it (its README's *Lens models*). A receiver that knows only
+pinholes keeps working from `fx`..`cy`, but places a distorted image wrongly
+away from its centre, so a sender to such a receiver converts the image to a
+pinhole first and sends that pinhole's intrinsics (`ramms-bag --convert`).
+UE-side cameras (CameraCapture) are pinholes and send no model.
+
 #### Depth dimensions
 
 A camera with separate depth intrinsics captures depth at its own resolution,
