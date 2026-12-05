@@ -219,6 +219,7 @@ flowchart LR
         Motion["FrameMotion<br/>0x04"]
         PC["PointCloud<br/>0x05"]
         Octo["OctoMap<br/>0x06"]
+        Mesh["MeshBlocks<br/>0x07"]
         FD["FrameData<br/>0x11"]
     end
 
@@ -245,6 +246,7 @@ flowchart LR
 | **Data** | `FrameMotion` | `0x04` | float32×2 motion / optical-flow vectors |
 | **Data** | `PointCloud` | `0x05` | Point-cloud data |
 | **Data** | `OctoMap` | `0x06` | OctoMap spatial data |
+| **Data** | `MeshBlocks` | `0x07` | A map's surface, block by block (see [Mesh blocks](#mesh-blocks-meshblocks-0x07)) |
 | **Data** | `FrameData` | `0x11` | Generic frame (pixel format described by `"fmt"` metadata) |
 | **Control** | `MetadataOnly` | `0xF0` | Metadata-only (no payload) |
 | **Control** | `Subscribe` | `0xF1` | Client subscribes to channels: `{"channels": [1, 101]}`; no list (or `[]`) = every channel. Answered with `Ack`. A client is sent frames only once it has subscribed. |
@@ -252,6 +254,63 @@ flowchart LR
 | **Control** | `Ack` | `0xFD` | Server acknowledgement |
 | **Control** | `Error` | `0xFE` | Server error response |
 | **Control** | `Ping` | `0xFF` | Keep-alive (bidirectional) |
+
+### Mesh blocks (`MeshBlocks`, `0x07`)
+
+A map's surface, a block at a time, sent to UE by a mapper such as nvblox (through
+rammp-ui-bridge's map streamer) or by `ramms-map` from
+[ramms-tools](https://github.com/rammp-org/ramms-tools). Maps go on channel **200** unless the
+sender says otherwise. `RammsStreamMeshBlocks.h` decodes them (`RammsMeshBlocks::Decode`, safe off
+the game thread); ramms-tools' `ramms_tools.streaming.meshblocks` is the reference encoder, and both
+are tested against the same golden bytes.
+
+The map is a grid of cubic blocks, each holding the triangles of the surface inside it. A message
+carries any number of blocks. A block sent again replaces the one the receiver has; a block with no
+vertices removes it. Map data is never dropped: a sender that falls behind sends each block's latest
+state once, rather than every change.
+
+**Payload** — the blocks one after another, little-endian, no padding:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `ix, iy, iz` | `int16` ×3 | Block index; its low corner is `index × block_size` |
+| `n` | `uint16` | Vertex count; `0` (with `t = 0`) removes the block |
+| `t` | `uint16` | Triangle count |
+| `position` | `uint16[n][3]` | `p = corner + (q / 65535 × 2 − 0.5) × block_size`: half a block of margin each side |
+| `colour` | `uint8[n][3]` | RGB |
+| `normal` | `int8[n][2]` | Octahedral, each component ÷ 127 |
+| `triangle` | `uint16[t][3]` | Vertex indices, counter-clockwise seen from the side the normals face |
+
+Positions are metres in the map's frame, in ROS's convention (right-handed, x forward, y left,
+z up). The receiver converts them to UE's (centimetres, y flipped, winding reversed). A payload
+is never compressed.
+
+**Metadata:**
+
+| Key | Meaning |
+|---|---|
+| `format` | `"mesh_blocks_v1"` |
+| `layer` | Which map this is, e.g. `"mesh"`; a receiver can show several |
+| `frame` | The map's frame, e.g. `"odom"` |
+| `units` | `"m"` |
+| `block_size` | Block edge in metres (any size; nvblox's is 16 voxels) |
+| `voxel_size` | The mapper's voxel size in metres, for display |
+| `epoch` | Changes when the mapper restarts or the map is reset: a receiver that sees a new epoch clears the layer |
+| `clear` | `true`: clear the layer before applying these blocks (a full resend starts with one) |
+| `blocks` | The number of blocks in the payload |
+| `part`, `parts` | A large update split across messages: part *i* of *n*, each a whole set of blocks |
+| `source` | What sent it, for logs |
+
+**Pose** — where the map is relative to the robot, sent as `MetadataOnly` (`0xF0`) on the map's
+channel:
+
+```json
+{"type": "pose", "layer": "mesh", "frame": "odom", "child_frame": "base_link",
+ "position": [x, y, z], "orientation": [qx, qy, qz, qw]}
+```
+
+`child_frame`'s pose in `frame`, ROS convention. RammpUI's world is fixed to the robot, so it places
+the map by the inverse of this pose. `RammsMeshBlocks::ParsePose` reads it.
 
 ### Client Connection Lifecycle
 

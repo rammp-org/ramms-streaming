@@ -20,6 +20,7 @@ enum class ERammsStreamMessageType : uint8
 	// Future spatial data
 	PointCloud = 0x05,
 	OctoMap = 0x06,
+	MeshBlocks = 0x07, // a map's surface, block by block (see RammsStreamMeshBlocks.h)
 
 	// Generic image (external → UE)
 	ImageData = 0x10,
@@ -62,6 +63,7 @@ inline ERammsFrameCategory GetFrameCategory(ERammsStreamMessageType Type)
 		case ERammsStreamMessageType::FrameMotion:
 		case ERammsStreamMessageType::PointCloud:
 		case ERammsStreamMessageType::OctoMap:
+		case ERammsStreamMessageType::MeshBlocks:
 		case ERammsStreamMessageType::FrameData:
 			return ERammsFrameCategory::Data;
 
