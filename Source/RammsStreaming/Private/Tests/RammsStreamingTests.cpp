@@ -386,6 +386,52 @@ bool FRammsStreamingSubscriptions::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsStreamingServerClosedClient, "Ramms.Streaming.Server.DeliversWhatAClosedClientSent",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsStreamingServerClosedClient::RunTest(const FString& Parameters)
+{
+	using namespace RammsStreamingTests;
+	FRammsStreamServer Server(0, 4);
+	if (!TestTrue(TEXT("server listens on a free port"), Server.StartListening()))
+	{
+		return false;
+	}
+	int32 Got = 0;
+	Server.OnMessageReceived.BindLambda([&Got](uint32, const FRammsStreamMessage& Msg) { Got += Msg.Header.ChannelID == 200 ? 1 : 0; });
+
+	// A sender that writes and hangs up at once, as `ramms-map clear` does.
+	FSocket* Client = ConnectClient(Server.GetPort(), 64 * 1024);
+	if (!TestNotNull(TEXT("client connects"), Client))
+	{
+		Server.StopListening();
+		return false;
+	}
+	TestTrue(TEXT("accepted"), WaitFor([&Server]() { return Server.GetConnectionCount() == 1; }, 3.0));
+	for (int32 i = 0; i < 5; ++i)
+	{
+		const TArray<uint8> Bytes = MakeFrame(ERammsStreamMessageType::MeshBlocks, 200, 1000)->Serialize();
+		int32				Total = 0, Sent = 0;
+		while (Total < Bytes.Num() && Client->Send(Bytes.GetData() + Total, Bytes.Num() - Total, Sent) && Sent > 0)
+		{
+			Total += Sent;
+		}
+	}
+	CloseClient(Client);
+	// Give the receive thread time to read everything and see the close before the server ticks: the
+	// connection is already gone by the first tick, with all five messages still undispatched.
+	FPlatformProcess::Sleep(0.3f);
+	WaitFor([&]() {
+		Server.Tick();
+		return Got >= 5;
+	},
+		3.0);
+	TestEqual(TEXT("all five delivered"), Got, 5);
+	TestEqual(TEXT("and the connection removed"), Server.GetConnectionCount(), 0);
+	Server.OnMessageReceived.Unbind();
+	Server.StopListening();
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsStreamingServerSlowClient, "Ramms.Streaming.Server.SlowClientDoesNotBlock",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 bool FRammsStreamingServerSlowClient::RunTest(const FString& Parameters)

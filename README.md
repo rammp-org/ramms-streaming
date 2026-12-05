@@ -293,7 +293,7 @@ is never compressed.
 | `layer` | Which map this is, e.g. `"mesh"`; a receiver can show several |
 | `frame` | The map's frame, e.g. `"odom"` |
 | `units` | `"m"` |
-| `block_size` | Block edge in metres (any size; nvblox's is 16 voxels) |
+| `block_size` | Block edge in metres (any size; nvblox's is 8 voxels) |
 | `voxel_size` | The mapper's voxel size in metres, for display |
 | `epoch` | Changes when the mapper restarts or the map is reset: a receiver that sees a new epoch clears the layer |
 | `clear` | `true`: clear the layer before applying these blocks (a full resend starts with one) |

@@ -389,10 +389,10 @@ void FRammsStreamServer::OnClientConnected(FSocket* ClientSocket)
 		*Conn->GetRemoteAddress(), GetConnectionCount());
 }
 
-void FRammsStreamServer::CleanupDisconnected()
+void FRammsStreamServer::CleanupDisconnected(TArray<TPair<uint32, FRammsStreamMessage>>& OutLeftover)
 {
 	// Destroyed after the lock is released: a connection's destructor joins its receive thread.
-	TArray<TSharedPtr<FRammsStreamConnection>> Removed;
+	TArray<TPair<uint32, TSharedPtr<FRammsStreamConnection>>> Removed;
 	{
 		FScopeLock	   Lock(&ConnectionsLock);
 		TArray<uint32> ToRemove;
@@ -409,13 +409,23 @@ void FRammsStreamServer::CleanupDisconnected()
 				Id);
 			TSharedPtr<FRammsStreamConnection> Conn;
 			Connections.RemoveAndCopyValue(Id, Conn);
-			Removed.Add(MoveTemp(Conn));
+			Removed.Emplace(Id, MoveTemp(Conn));
 		}
 	}
-	for (const TSharedPtr<FRammsStreamConnection>& Conn : Removed)
+	TArray<FRammsStreamMessage> Leftover;
+	for (const TPair<uint32, TSharedPtr<FRammsStreamConnection>>& Pair : Removed)
 	{
+		const TSharedPtr<FRammsStreamConnection>& Conn = Pair.Value;
 		if (Conn.IsValid())
 		{
+			// What a client sent just before it closed is still delivered: a sender that writes and hangs up
+			// at once (ramms-map clear) would otherwise lose everything that had not been dispatched yet.
+			// Its receive thread has finished (it is no longer connected), so nothing more can arrive.
+			Conn->DrainInbound(Leftover);
+			for (FRammsStreamMessage& Msg : Leftover)
+			{
+				OutLeftover.Emplace(Pair.Key, MoveTemp(Msg));
+			}
 			Conn->RequestStop();
 			Stats.TotalBytesReceived += Conn->ConsumeReceivedBytes();
 		}
@@ -428,11 +438,11 @@ void FRammsStreamServer::CleanupDisconnected()
 
 void FRammsStreamServer::Tick()
 {
-	CleanupDisconnected();
-
-	// Collect inbound messages from all connections
+	// Collect inbound messages: first what closed connections left, then from those still open.
 	TArray<TPair<uint32, FRammsStreamMessage>> InboundMessages;
 	TArray<FRammsStreamMessage>				   ConnMessages;
+	CleanupDisconnected(InboundMessages);
+
 	{
 		FScopeLock Lock(&ConnectionsLock);
 		for (auto& Pair : Connections)
