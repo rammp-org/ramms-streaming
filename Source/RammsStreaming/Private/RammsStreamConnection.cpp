@@ -98,7 +98,13 @@ void FRammsStreamConnection::EnqueueInbound(FRammsStreamMessage&& Msg)
 				{
 					return; // only map data queued: this message is the one dropped
 				}
-				if (Drop != INDEX_NONE)
+				if (Drop == 0)
+				{
+					// The oldest itself (the usual case, frames only): O(1), the head moves on.
+					InboundHead = (InboundHead + 1) % Size;
+					--InboundCount;
+				}
+				else if (Drop != INDEX_NONE)
 				{
 					for (int32 i = Drop; i + 1 < InboundCount; ++i)
 					{

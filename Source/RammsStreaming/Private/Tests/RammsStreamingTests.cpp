@@ -445,10 +445,15 @@ bool FRammsStreamingServerKeepsMapData::RunTest(const FString& Parameters)
 	}
 	TArray<int32> Map;
 	int32		  Frames = 0;
+	int32		  Poses = 0;
 	Server.OnMessageReceived.BindLambda([&](uint32, const FRammsStreamMessage& Msg) {
 		if (Msg.Header.MessageType == ERammsStreamMessageType::MeshBlocks)
 		{
 			Map.Add(Msg.Payload.Num());
+		}
+		else if (Msg.Header.MessageType == ERammsStreamMessageType::MetadataOnly)
+		{
+			++Poses;
 		}
 		else
 		{
@@ -476,13 +481,18 @@ bool FRammsStreamingServerKeepsMapData::RunTest(const FString& Parameters)
 		Send(MakeFrame(ERammsStreamMessageType::MeshBlocks, 200, 1000 + i));
 		Send(MakeFrame(ERammsStreamMessageType::FrameRGB, 0, 64));
 	}
+	// The map's pose, sent once after it all, as ramms-map send --pose does.
+	TSharedRef<FRammsStreamMessage> Pose = MakeFrame(ERammsStreamMessageType::MetadataOnly, 200, 0);
+	Pose->SetMetadataString(TEXT("{\"type\":\"pose\"}"));
+	Send(Pose);
 	FPlatformProcess::Sleep(0.3f);
 	WaitFor([&]() {
 		Server.Tick();
-		return Map.Num() >= 12;
+		return Map.Num() >= 12 && Poses >= 1;
 	},
 		3.0);
 	TestEqual(TEXT("every map message delivered"), Map.Num(), 12);
+	TestEqual(TEXT("and the pose after them"), Poses, 1);
 	bool bInOrder = true;
 	for (int32 i = 0; i < Map.Num(); ++i)
 	{
