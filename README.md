@@ -267,7 +267,10 @@ are tested against the same golden bytes.
 The map is a grid of cubic blocks, each holding the triangles of the surface inside it. A message
 carries any number of blocks. A block sent again replaces the one the receiver has; a block with no
 vertices removes it. Map data is never dropped: a sender that falls behind sends each block's latest
-state once, rather than every change.
+state once, rather than every change. The receiving side keeps it too: when a connection's inbound
+queue (`MaxInboundQueueSize`, 64 by default) is full, its oldest message that is not map data makes
+room, and with nothing else in it the receive thread waits for the game thread to take some, so the
+sender waits as well (TCP's own backpressure) rather than a map change being lost.
 
 **Payload** — the blocks one after another, little-endian, no padding:
 

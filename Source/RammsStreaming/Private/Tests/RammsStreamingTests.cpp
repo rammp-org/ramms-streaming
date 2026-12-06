@@ -432,6 +432,70 @@ bool FRammsStreamingServerClosedClient::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsStreamingServerKeepsMapData, "Ramms.Streaming.Server.KeepsMapDataOnAFullQueue",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsStreamingServerKeepsMapData::RunTest(const FString& Parameters)
+{
+	using namespace RammsStreamingTests;
+	FRammsStreamServer Server(0, 4);
+	Server.DefaultMaxInboundQueueSize = 4;
+	if (!TestTrue(TEXT("server listens on a free port"), Server.StartListening()))
+	{
+		return false;
+	}
+	TArray<int32> Map;
+	int32		  Frames = 0;
+	Server.OnMessageReceived.BindLambda([&](uint32, const FRammsStreamMessage& Msg) {
+		if (Msg.Header.MessageType == ERammsStreamMessageType::MeshBlocks)
+		{
+			Map.Add(Msg.Payload.Num());
+		}
+		else
+		{
+			++Frames;
+		}
+	});
+	FSocket* Client = ConnectClient(Server.GetPort(), 64 * 1024);
+	if (!TestNotNull(TEXT("client connects"), Client))
+	{
+		Server.StopListening();
+		return false;
+	}
+	TestTrue(TEXT("accepted"), WaitFor([&Server]() { return Server.GetConnectionCount() == 1; }, 3.0));
+	// Three times the queue's room, map data and frames in turn, all before the server ticks.
+	auto Send = [Client](const TSharedRef<FRammsStreamMessage>& Msg) {
+		const TArray<uint8> Bytes = Msg->Serialize();
+		int32				Total = 0, Sent = 0;
+		while (Total < Bytes.Num() && Client->Send(Bytes.GetData() + Total, Bytes.Num() - Total, Sent) && Sent > 0)
+		{
+			Total += Sent;
+		}
+	};
+	for (int32 i = 0; i < 12; ++i)
+	{
+		Send(MakeFrame(ERammsStreamMessageType::MeshBlocks, 200, 1000 + i));
+		Send(MakeFrame(ERammsStreamMessageType::FrameRGB, 0, 64));
+	}
+	FPlatformProcess::Sleep(0.3f);
+	WaitFor([&]() {
+		Server.Tick();
+		return Map.Num() >= 12;
+	},
+		3.0);
+	TestEqual(TEXT("every map message delivered"), Map.Num(), 12);
+	bool bInOrder = true;
+	for (int32 i = 0; i < Map.Num(); ++i)
+	{
+		bInOrder &= Map[i] == 1000 + i;
+	}
+	TestTrue(TEXT("in the order sent"), bInOrder);
+	TestTrue(TEXT("frames dropped to make room"), Frames < 12);
+	CloseClient(Client);
+	Server.OnMessageReceived.Unbind();
+	Server.StopListening();
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsStreamingServerSlowClient, "Ramms.Streaming.Server.SlowClientDoesNotBlock",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 bool FRammsStreamingServerSlowClient::RunTest(const FString& Parameters)

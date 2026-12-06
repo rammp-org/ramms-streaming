@@ -420,13 +420,15 @@ void FRammsStreamServer::CleanupDisconnected(TArray<TPair<uint32, FRammsStreamMe
 		{
 			// What a client sent just before it closed is still delivered: a sender that writes and hangs up
 			// at once (ramms-map clear) would otherwise lose everything that had not been dispatched yet.
-			// Its receive thread has finished (it is no longer connected), so nothing more can arrive.
+			// Not connected is not always the receive thread done (a failed send marks it too): stop it and
+			// wait for it first, outside ConnectionsLock, so nothing can arrive after the drain.
+			Conn->RequestStop();
+			Conn->WaitForReceiveThread();
 			Conn->DrainInbound(Leftover);
 			for (FRammsStreamMessage& Msg : Leftover)
 			{
 				OutLeftover.Emplace(Pair.Key, MoveTemp(Msg));
 			}
-			Conn->RequestStop();
 			Stats.TotalBytesReceived += Conn->ConsumeReceivedBytes();
 		}
 	}

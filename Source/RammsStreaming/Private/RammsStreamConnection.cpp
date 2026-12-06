@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "RammsStreamConnection.h"
+#include "HAL/PlatformProcess.h"
 #include "HAL/RunnableThread.h"
 #include "Misc/ScopeExit.h"
 #include "SocketSubsystem.h"
@@ -53,6 +54,69 @@ void FRammsStreamConnection::Start()
 			TEXT("RMSS: Failed to create recv thread for connection %u!"),
 			ConnectionId);
 		bConnected = false;
+	}
+}
+
+void FRammsStreamConnection::WaitForReceiveThread()
+{
+	if (RecvThread)
+	{
+		RecvThread->WaitForCompletion();
+	}
+}
+
+void FRammsStreamConnection::EnqueueInbound(FRammsStreamMessage&& Msg)
+{
+	const bool bKeep = MustKeepInbound(Msg);
+	while (!bStopping)
+	{
+		{
+			FScopeLock	Lock(&InboundLock);
+			const int32 Cap = MaxInboundQueueSize.Load();
+			if (Cap <= 0)
+			{
+				// Unbounded: plain append (no dropping).
+				InboundRing.Add(MoveTemp(Msg));
+				++InboundCount;
+				return;
+			}
+			EnsureInboundRingCapacity(Cap);
+			const int32 Size = InboundRing.Num();
+			if (InboundCount >= Cap)
+			{
+				// Full: the oldest message that may be dropped makes room, the later ones moving up one.
+				int32 Drop = INDEX_NONE;
+				for (int32 i = 0; i < InboundCount; ++i)
+				{
+					if (!MustKeepInbound(InboundRing[(InboundHead + i) % Size]))
+					{
+						Drop = i;
+						break;
+					}
+				}
+				if (Drop == INDEX_NONE && !bKeep)
+				{
+					return; // only map data queued: this message is the one dropped
+				}
+				if (Drop != INDEX_NONE)
+				{
+					for (int32 i = Drop; i + 1 < InboundCount; ++i)
+					{
+						InboundRing[(InboundHead + i) % Size] = MoveTemp(InboundRing[(InboundHead + i + 1) % Size]);
+					}
+					--InboundCount;
+				}
+			}
+			if (InboundCount < Cap)
+			{
+				InboundRing[(InboundHead + InboundCount) % Size] = MoveTemp(Msg);
+				++InboundCount;
+				return;
+			}
+		}
+		// Only map data queued and this is map data too: wait for the game thread to take some. The socket
+		// is not read meanwhile, so the sender waits too (TCP's own backpressure) rather than anything being lost.
+		FPlatformProcess::Sleep(0.002f);
 	}
 }
 
@@ -128,35 +192,7 @@ uint32 FRammsStreamConnection::Run()
 				break; // incomplete message, wait for more data
 			}
 
-			// Enqueue the parsed message (drop oldest if over capacity)
-			{
-				FScopeLock Lock(&InboundLock);
-
-				const int32 Cap = MaxInboundQueueSize.Load();
-				if (Cap > 0)
-				{
-					// Bounded ring-buffer path — O(1) drop and enqueue.
-					EnsureInboundRingCapacity(Cap);
-
-					if (InboundCount >= Cap)
-					{
-						// Drop the oldest (Cap - 1) keeps one slot for the new msg.
-						const int32 Excess = InboundCount - Cap + 1;
-						InboundHead = (InboundHead + Excess) % InboundRing.Num();
-						InboundCount -= Excess;
-					}
-
-					const int32 Tail = (InboundHead + InboundCount) % InboundRing.Num();
-					InboundRing[Tail] = MoveTemp(Msg);
-					++InboundCount;
-				}
-				else
-				{
-					// Unbounded — plain append (no dropping).
-					InboundRing.Add(MoveTemp(Msg));
-					++InboundCount;
-				}
-			}
+			EnqueueInbound(MoveTemp(Msg));
 
 			Offset += Consumed;
 		}
