@@ -1060,6 +1060,10 @@ bool FRammsStreamingMeshBlocksRefusals::RunTest(const FString& Parameters)
 	BadIndex[10 + 4 * 11 + 6] = 9; // the quad's second triangle's first index -> vertex 9 of 4
 	TestFalse(TEXT("index out of range"), RammsMeshBlocks::DecodePayload(BadIndex, 0.4, 3, Blocks, Error));
 
+	TArray<uint8> BadRemoval(Golden.GetData(), Golden.Num());
+	BadRemoval[Golden.Num() - 2] = 1; // the removal's triangle count: a record with t = 1 and n = 0
+	TestFalse(TEXT("triangles without vertices"), RammsMeshBlocks::DecodePayload(BadRemoval, 0.4, 3, Blocks, Error));
+
 	FRammsMeshBlocksInfo Info;
 	TestFalse(TEXT("no block size"),
 		RammsMeshBlocks::ParseInfo(MakeMeshBlocksMessage(Golden, TEXT("{\"format\":\"mesh_blocks_v1\",\"blocks\":3}")), Info, Error));
@@ -1091,6 +1095,12 @@ bool FRammsStreamingMeshBlocksPose::RunTest(const FString& Parameters)
 
 	Message.SetMetadataString(TEXT("{\"type\":\"stats\"}"));
 	TestFalse(TEXT("not a pose"), RammsMeshBlocks::ParsePose(Message, Pose));
+	Message.SetMetadataString(TEXT("{\"type\":\"pose\",\"position\":[1,null,0],\"orientation\":[0,0,0,1]}"));
+	TestFalse(TEXT("a null component"), RammsMeshBlocks::ParsePose(Message, Pose));
+	Message.SetMetadataString(TEXT("{\"type\":\"pose\",\"position\":[1,\"2\",0],\"orientation\":[0,0,0,1]}"));
+	TestFalse(TEXT("a string component"), RammsMeshBlocks::ParsePose(Message, Pose));
+	Message.SetMetadataString(TEXT("{\"type\":\"pose\",\"position\":[1,2,0],\"orientation\":[0,0,0,0]}"));
+	TestFalse(TEXT("no rotation"), RammsMeshBlocks::ParsePose(Message, Pose));
 	return true;
 }
 

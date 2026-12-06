@@ -115,6 +115,13 @@ bool RammsMeshBlocks::DecodePayload(TConstArrayView<uint8> Payload, double Block
 		Off += RecordHeaderBytes;
 		if (N == 0)
 		{
+			if (T != 0)
+			{
+				// A removal is n = 0 and t = 0: triangles with no vertices are a malformed record.
+				OutError = FString::Printf(TEXT("block (%d, %d, %d): %d triangles but no vertices"),
+					Block.Index.X, Block.Index.Y, Block.Index.Z, T);
+				return false;
+			}
 			continue; // removed
 		}
 		const int64 Need = int64(N) * BytesPerVertex + int64(T) * BytesPerTriangle;
@@ -194,13 +201,37 @@ bool RammsMeshBlocks::ParsePose(const FRammsStreamMessage& Message, FRammsMapPos
 	{
 		return false;
 	}
+	// Every component a finite number, and a quaternion that has a direction: anything else is refused
+	// rather than read as 0 or as no rotation.
+	double P[3];
+	double Q[4];
+	auto   Number = [](const TSharedPtr<FJsonValue>& Value, double& Out) {
+		return Value.IsValid() && Value->Type == EJson::Number && FMath::IsFinite(Out = Value->AsNumber());
+	};
+	for (int32 I = 0; I < 3; ++I)
+	{
+		if (!Number((*Position)[I], P[I]))
+		{
+			return false;
+		}
+	}
+	for (int32 I = 0; I < 4; ++I)
+	{
+		if (!Number((*Orientation)[I], Q[I]))
+		{
+			return false;
+		}
+	}
+	const FQuat4d Rotation(Q[0], Q[1], Q[2], Q[3]);
+	if (Rotation.SizeSquared() < 1e-12)
+	{
+		return false;
+	}
 	OutPose = FRammsMapPose();
 	Json->TryGetStringField(TEXT("layer"), OutPose.Layer);
 	Json->TryGetStringField(TEXT("frame"), OutPose.Frame);
 	Json->TryGetStringField(TEXT("child_frame"), OutPose.ChildFrame);
-	OutPose.Position = FVector3d((*Position)[0]->AsNumber(), (*Position)[1]->AsNumber(), (*Position)[2]->AsNumber());
-	OutPose.Orientation = FQuat4d((*Orientation)[0]->AsNumber(), (*Orientation)[1]->AsNumber(),
-		(*Orientation)[2]->AsNumber(), (*Orientation)[3]->AsNumber());
-	OutPose.Orientation.Normalize();
+	OutPose.Position = FVector3d(P[0], P[1], P[2]);
+	OutPose.Orientation = Rotation.GetNormalized();
 	return true;
 }
