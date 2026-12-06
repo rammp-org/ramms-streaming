@@ -18,6 +18,7 @@
 #include "RammsCameraStreams.h"
 #include "RammsStreamConnection.h"
 #include "RammsStreamImageDecode.h"
+#include "RammsStreamMeshBlocks.h"
 #include "RammsStreamSinkComponent.h"
 #include "RammsStreamProtocol.h"
 #include "RammsStreamServer.h"
@@ -382,6 +383,126 @@ bool FRammsStreamingSubscriptions::RunTest(const FString& Parameters)
 	Server.StopListening();
 	CloseClient(Sender);
 	CloseClient(Viewer);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsStreamingServerClosedClient, "Ramms.Streaming.Server.DeliversWhatAClosedClientSent",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsStreamingServerClosedClient::RunTest(const FString& Parameters)
+{
+	using namespace RammsStreamingTests;
+	FRammsStreamServer Server(0, 4);
+	if (!TestTrue(TEXT("server listens on a free port"), Server.StartListening()))
+	{
+		return false;
+	}
+	int32 Got = 0;
+	Server.OnMessageReceived.BindLambda([&Got](uint32, const FRammsStreamMessage& Msg) { Got += Msg.Header.ChannelID == 200 ? 1 : 0; });
+
+	// A sender that writes and hangs up at once, as `ramms-map clear` does.
+	FSocket* Client = ConnectClient(Server.GetPort(), 64 * 1024);
+	if (!TestNotNull(TEXT("client connects"), Client))
+	{
+		Server.StopListening();
+		return false;
+	}
+	TestTrue(TEXT("accepted"), WaitFor([&Server]() { return Server.GetConnectionCount() == 1; }, 3.0));
+	for (int32 i = 0; i < 5; ++i)
+	{
+		const TArray<uint8> Bytes = MakeFrame(ERammsStreamMessageType::MeshBlocks, 200, 1000)->Serialize();
+		int32				Total = 0, Sent = 0;
+		while (Total < Bytes.Num() && Client->Send(Bytes.GetData() + Total, Bytes.Num() - Total, Sent) && Sent > 0)
+		{
+			Total += Sent;
+		}
+	}
+	CloseClient(Client);
+	// Give the receive thread time to read everything and see the close before the server ticks: the
+	// connection is already gone by the first tick, with all five messages still undispatched.
+	FPlatformProcess::Sleep(0.3f);
+	WaitFor([&]() {
+		Server.Tick();
+		return Got >= 5;
+	},
+		3.0);
+	TestEqual(TEXT("all five delivered"), Got, 5);
+	TestEqual(TEXT("and the connection removed"), Server.GetConnectionCount(), 0);
+	Server.OnMessageReceived.Unbind();
+	Server.StopListening();
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsStreamingServerKeepsMapData, "Ramms.Streaming.Server.KeepsMapDataOnAFullQueue",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsStreamingServerKeepsMapData::RunTest(const FString& Parameters)
+{
+	using namespace RammsStreamingTests;
+	FRammsStreamServer Server(0, 4);
+	Server.DefaultMaxInboundQueueSize = 4;
+	if (!TestTrue(TEXT("server listens on a free port"), Server.StartListening()))
+	{
+		return false;
+	}
+	TArray<int32> Map;
+	int32		  Frames = 0;
+	int32		  Poses = 0;
+	Server.OnMessageReceived.BindLambda([&](uint32, const FRammsStreamMessage& Msg) {
+		if (Msg.Header.MessageType == ERammsStreamMessageType::MeshBlocks)
+		{
+			Map.Add(Msg.Payload.Num());
+		}
+		else if (Msg.Header.MessageType == ERammsStreamMessageType::MetadataOnly)
+		{
+			++Poses;
+		}
+		else
+		{
+			++Frames;
+		}
+	});
+	FSocket* Client = ConnectClient(Server.GetPort(), 64 * 1024);
+	if (!TestNotNull(TEXT("client connects"), Client))
+	{
+		Server.StopListening();
+		return false;
+	}
+	TestTrue(TEXT("accepted"), WaitFor([&Server]() { return Server.GetConnectionCount() == 1; }, 3.0));
+	// Three times the queue's room, map data and frames in turn, all before the server ticks.
+	auto Send = [Client](const TSharedRef<FRammsStreamMessage>& Msg) {
+		const TArray<uint8> Bytes = Msg->Serialize();
+		int32				Total = 0, Sent = 0;
+		while (Total < Bytes.Num() && Client->Send(Bytes.GetData() + Total, Bytes.Num() - Total, Sent) && Sent > 0)
+		{
+			Total += Sent;
+		}
+	};
+	for (int32 i = 0; i < 12; ++i)
+	{
+		Send(MakeFrame(ERammsStreamMessageType::MeshBlocks, 200, 1000 + i));
+		Send(MakeFrame(ERammsStreamMessageType::FrameRGB, 0, 64));
+	}
+	// The map's pose, sent once after it all, as ramms-map send --pose does.
+	TSharedRef<FRammsStreamMessage> Pose = MakeFrame(ERammsStreamMessageType::MetadataOnly, 200, 0);
+	Pose->SetMetadataString(TEXT("{\"type\":\"pose\"}"));
+	Send(Pose);
+	FPlatformProcess::Sleep(0.3f);
+	WaitFor([&]() {
+		Server.Tick();
+		return Map.Num() >= 12 && Poses >= 1;
+	},
+		3.0);
+	TestEqual(TEXT("every map message delivered"), Map.Num(), 12);
+	TestEqual(TEXT("and the pose after them"), Poses, 1);
+	bool bInOrder = true;
+	for (int32 i = 0; i < Map.Num(); ++i)
+	{
+		bInOrder &= Map[i] == 1000 + i;
+	}
+	TestTrue(TEXT("in the order sent"), bInOrder);
+	TestTrue(TEXT("frames dropped to make room"), Frames < 12);
+	CloseClient(Client);
+	Server.OnMessageReceived.Unbind();
+	Server.StopListening();
 	return true;
 }
 
@@ -898,6 +1019,162 @@ bool FRammsStreamingSinkCompressedFrames::RunTest(const FString& Parameters)
 	FRammsStreamSinkTestAccess::Process(*Sink);
 	TestTrue(TEXT("the failure lands too"), Settle(*Sink));
 	TestTrue(TEXT("the last good frame stays"), Near(Middle(*Sink, 10, 64, 40), FColor(0, 0, 255, 255), 8));
+	return true;
+}
+
+// --- MESH_BLOCKS ---------------------------------------------------------------------------------
+
+namespace
+{
+	// ramms-tools' tests/fixtures/mesh_blocks_golden.bin: the same bytes are tested on both sides.
+	// Blocks of 0.4 m: (0,0,0) a quad at z = 0.1, (-1,2,0) one triangle, (3,-4,1) removed.
+	const uint8 GMeshBlocksGolden[] = {
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x02, 0x00, 0x00, 0x50, 0x00, 0x50, 0x00, 0x60,
+		0xFF, 0xAF, 0x00, 0x50, 0x00, 0x60, 0xFF, 0xAF, 0xFF, 0xAF, 0x00, 0x60, 0x00, 0x50, 0xFF, 0xAF,
+		0x00, 0x60, 0xFF, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x00,
+		0x03, 0x00, 0xFF, 0xFF, 0x02, 0x00, 0x00, 0x00, 0x03, 0x00, 0x01, 0x00, 0x00, 0x60, 0x00, 0x50,
+		0x66, 0x46, 0xFF, 0x9F, 0x00, 0x50, 0x66, 0x46, 0xFF, 0x7F, 0x00, 0x70, 0xFF, 0x9F, 0x0A, 0x14,
+		0x1E, 0x28, 0x32, 0x3C, 0x46, 0x50, 0x5A, 0x7F, 0x00, 0x00, 0x81, 0x7F, 0x7F, 0x00, 0x00, 0x01,
+		0x00, 0x02, 0x00, 0x03, 0x00, 0xFC, 0xFF, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00};
+
+	FRammsStreamMessage MakeMeshBlocksMessage(TConstArrayView<uint8> Payload, const FString& Metadata)
+	{
+		FRammsStreamMessage Message;
+		Message.Header.MessageType = ERammsStreamMessageType::MeshBlocks;
+		Message.Header.ChannelID = RammsMeshBlocks::DefaultChannel;
+		Message.SetMetadataString(Metadata);
+		Message.Payload = TArray<uint8>(Payload.GetData(), Payload.Num());
+		return Message;
+	}
+
+	const TCHAR* GMeshBlocksMetadata = TEXT("{\"format\":\"mesh_blocks_v1\",\"layer\":\"mesh\",\"frame\":\"odom\","
+		"\"units\":\"m\",\"block_size\":0.4,\"voxel_size\":0.05,\"epoch\":7,\"clear\":true,\"blocks\":3,"
+		"\"part\":1,\"parts\":1,\"source\":\"test\"}");
+
+	bool NearVec(const FVector3f& A, const FVector3f& B, float Tolerance)
+	{
+		return A.Equals(B, Tolerance);
+	}
+} // namespace
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsStreamingMeshBlocksGolden, "Ramms.Streaming.MeshBlocks.Golden",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsStreamingMeshBlocksGolden::RunTest(const FString& Parameters)
+{
+	TestEqual(TEXT("MeshBlocks is 0x07"), static_cast<uint8>(ERammsStreamMessageType::MeshBlocks), uint8(0x07));
+	TestTrue(TEXT("MeshBlocks is data"), GetFrameCategory(ERammsStreamMessageType::MeshBlocks) == ERammsFrameCategory::Data);
+
+	const FRammsStreamMessage Message = MakeMeshBlocksMessage(GMeshBlocksGolden, GMeshBlocksMetadata);
+	FRammsMeshBlocksInfo	  Info;
+	TArray<FRammsMeshBlock>	  Blocks;
+	FString					  Error;
+	if (!TestTrue(TEXT("decodes"), RammsMeshBlocks::Decode(Message, Info, Blocks, Error)))
+	{
+		AddError(Error);
+		return false;
+	}
+	TestEqual(TEXT("frame"), Info.Frame, FString(TEXT("odom")));
+	TestEqual(TEXT("block size"), Info.BlockSize, 0.4);
+	TestEqual(TEXT("voxel size"), Info.VoxelSize, 0.05);
+	TestTrue(TEXT("epoch"), Info.Epoch == 7);
+	TestTrue(TEXT("clear"), Info.bClear);
+	TestEqual(TEXT("source"), Info.Source, FString(TEXT("test")));
+	if (!TestEqual(TEXT("three blocks"), Blocks.Num(), 3))
+	{
+		return false;
+	}
+
+	// The quad: corners (0.05, 0.05), (0.35, 0.05), (0.35, 0.35), (0.05, 0.35) at z = 0.1.
+	const FRammsMeshBlock& Quad = Blocks[0];
+	const float			   Step = 0.8f / 65535.0f; // one quantum, 2 x block size / 65535
+	TestTrue(TEXT("quad index"), Quad.Index == FIntVector(0, 0, 0));
+	TestEqual(TEXT("quad vertices"), Quad.Positions.Num(), 4);
+	TestTrue(TEXT("quad v0"), NearVec(Quad.Positions[0], FVector3f(0.05f, 0.05f, 0.1f), Step));
+	TestTrue(TEXT("quad v2"), NearVec(Quad.Positions[2], FVector3f(0.35f, 0.35f, 0.1f), Step));
+	TestEqual(TEXT("quad colour 0"), Quad.Colors[0], FColor(255, 0, 0, 255));
+	TestEqual(TEXT("quad colour 3"), Quad.Colors[3], FColor(255, 255, 255, 255));
+	TestTrue(TEXT("quad normal"), NearVec(Quad.Normals[1], FVector3f(0, 0, 1), 1e-3f));
+	TestTrue(TEXT("quad triangles"), Quad.Triangles == TArray<uint16>({ 0, 1, 2, 0, 2, 3 }));
+
+	// The triangle in block (-1, 2, 0): a negative index puts it at x < 0.
+	const FRammsMeshBlock& Tri = Blocks[1];
+	TestTrue(TEXT("triangle index"), Tri.Index == FIntVector(-1, 2, 0));
+	TestTrue(TEXT("triangle v0"), NearVec(Tri.Positions[0], FVector3f(-0.3f, 0.85f, 0.02f), Step));
+	TestTrue(TEXT("triangle v2"), NearVec(Tri.Positions[2], FVector3f(-0.2f, 0.95f, 0.3f), Step));
+	TestEqual(TEXT("triangle colour 1"), Tri.Colors[1], FColor(40, 50, 60, 255));
+	TestTrue(TEXT("normal +x"), NearVec(Tri.Normals[0], FVector3f(1, 0, 0), 1e-3f));
+	TestTrue(TEXT("normal -y"), NearVec(Tri.Normals[1], FVector3f(0, -1, 0), 1e-3f));
+	TestTrue(TEXT("normal -z"), NearVec(Tri.Normals[2], FVector3f(0, 0, -1), 1e-3f));
+	TestTrue(TEXT("triangle"), Tri.Triangles == TArray<uint16>({ 0, 1, 2 }));
+
+	TestTrue(TEXT("removal index"), Blocks[2].Index == FIntVector(3, -4, 1));
+	TestTrue(TEXT("removal"), Blocks[2].IsRemoval());
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsStreamingMeshBlocksRefusals, "Ramms.Streaming.MeshBlocks.Refusals",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsStreamingMeshBlocksRefusals::RunTest(const FString& Parameters)
+{
+	const TConstArrayView<uint8> Golden(GMeshBlocksGolden);
+	TArray<FRammsMeshBlock>		 Blocks;
+	FString						 Error;
+
+	TestFalse(TEXT("cut short"), RammsMeshBlocks::DecodePayload(Golden.Left(Golden.Num() - 11), 0.4, 3, Blocks, Error));
+	TestFalse(TEXT("one block missing"), RammsMeshBlocks::DecodePayload(Golden.Left(Golden.Num() - 10), 0.4, 3, Blocks, Error));
+	TestTrue(TEXT("count unchecked"), RammsMeshBlocks::DecodePayload(Golden.Left(Golden.Num() - 10), 0.4, -1, Blocks, Error));
+	TestEqual(TEXT("two blocks without the removal"), Blocks.Num(), 2);
+
+	TArray<uint8> Extra(Golden.GetData(), Golden.Num());
+	Extra.Add(0);
+	TestFalse(TEXT("bytes left over"), RammsMeshBlocks::DecodePayload(Extra, 0.4, 3, Blocks, Error));
+
+	TArray<uint8> BadIndex(Golden.GetData(), Golden.Num());
+	BadIndex[10 + 4 * 11 + 6] = 9; // the quad's second triangle's first index -> vertex 9 of 4
+	TestFalse(TEXT("index out of range"), RammsMeshBlocks::DecodePayload(BadIndex, 0.4, 3, Blocks, Error));
+
+	TArray<uint8> BadRemoval(Golden.GetData(), Golden.Num());
+	BadRemoval[Golden.Num() - 2] = 1; // the removal's triangle count: a record with t = 1 and n = 0
+	TestFalse(TEXT("triangles without vertices"), RammsMeshBlocks::DecodePayload(BadRemoval, 0.4, 3, Blocks, Error));
+
+	FRammsMeshBlocksInfo Info;
+	TestFalse(TEXT("no block size"),
+		RammsMeshBlocks::ParseInfo(MakeMeshBlocksMessage(Golden, TEXT("{\"format\":\"mesh_blocks_v1\",\"blocks\":3}")), Info, Error));
+	TestFalse(TEXT("other format"),
+		RammsMeshBlocks::ParseInfo(MakeMeshBlocksMessage(Golden, TEXT("{\"format\":\"mesh_blocks_v9\",\"block_size\":0.4}")), Info, Error));
+
+	FRammsStreamMessage Compressed = MakeMeshBlocksMessage(Golden, GMeshBlocksMetadata);
+	Compressed.Header.SetCompression(ERammsStreamCompression::LZ4);
+	TestFalse(TEXT("compressed"), RammsMeshBlocks::ParseInfo(Compressed, Info, Error));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsStreamingMeshBlocksPose, "Ramms.Streaming.MeshBlocks.Pose",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsStreamingMeshBlocksPose::RunTest(const FString& Parameters)
+{
+	FRammsStreamMessage Message;
+	Message.Header.MessageType = ERammsStreamMessageType::MetadataOnly;
+	Message.SetMetadataString(TEXT("{\"type\":\"pose\",\"layer\":\"mesh\",\"frame\":\"odom\",\"child_frame\":\"base_link\","
+		"\"position\":[1.5,-2,0.25],\"orientation\":[0,0,0.7071068,0.7071068]}"));
+	FRammsMapPose Pose;
+	if (!TestTrue(TEXT("parses"), RammsMeshBlocks::ParsePose(Message, Pose)))
+	{
+		return false;
+	}
+	TestEqual(TEXT("child frame"), Pose.ChildFrame, FString(TEXT("base_link")));
+	TestTrue(TEXT("position"), Pose.Position.Equals(FVector3d(1.5, -2.0, 0.25), 1e-9));
+	TestTrue(TEXT("yaw 90"), Pose.Orientation.RotateVector(FVector3d::ForwardVector).Equals(FVector3d(0, 1, 0), 1e-6));
+
+	Message.SetMetadataString(TEXT("{\"type\":\"stats\"}"));
+	TestFalse(TEXT("not a pose"), RammsMeshBlocks::ParsePose(Message, Pose));
+	Message.SetMetadataString(TEXT("{\"type\":\"pose\",\"position\":[1,null,0],\"orientation\":[0,0,0,1]}"));
+	TestFalse(TEXT("a null component"), RammsMeshBlocks::ParsePose(Message, Pose));
+	Message.SetMetadataString(TEXT("{\"type\":\"pose\",\"position\":[1,\"2\",0],\"orientation\":[0,0,0,1]}"));
+	TestFalse(TEXT("a string component"), RammsMeshBlocks::ParsePose(Message, Pose));
+	Message.SetMetadataString(TEXT("{\"type\":\"pose\",\"position\":[1,2,0],\"orientation\":[0,0,0,0]}"));
+	TestFalse(TEXT("no rotation"), RammsMeshBlocks::ParsePose(Message, Pose));
 	return true;
 }
 

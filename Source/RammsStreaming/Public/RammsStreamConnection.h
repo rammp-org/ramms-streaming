@@ -30,6 +30,9 @@ public:
 	// ── Lifecycle ────────────────────────────────────────────────────
 	void Start();
 	void RequestStop();
+
+	/** Wait for the receive thread to finish (after RequestStop): nothing more can be queued inbound then. */
+	void WaitForReceiveThread();
 	bool IsConnected() const { return bConnected; }
 
 	// ── Subscriptions ────────────────────────────────────────────────
@@ -112,7 +115,9 @@ public:
 	void DrainInbound(TArray<FRammsStreamMessage>& OutMessages);
 
 	/** Maximum number of inbound messages to buffer before dropping oldest.
-	 *  0 = unlimited (legacy behaviour). */
+	 *  0 = unlimited (legacy behaviour). Map data (MESH_BLOCKS) and metadata-only messages are never dropped
+	 *  (MustKeepInbound): a full queue drops its oldest other message for one, and with nothing else to drop
+	 *  the receive thread waits for room. */
 	TAtomic<int32> MaxInboundQueueSize = 0;
 
 	/** The bytes received since the last call (for the server's statistics). Thread-safe. */
@@ -173,6 +178,17 @@ private:
 
 	/** Ensure the ring backing store has room for at least Cap elements. */
 	void EnsureInboundRingCapacity(int32 Cap);
+
+	/** Queue a received message (receive thread), by the rules on MaxInboundQueueSize. */
+	void EnqueueInbound(FRammsStreamMessage&& Msg);
+
+	/** Messages never dropped from the inbound queue: map changes, which later ones cannot make up for, and
+	 *  metadata-only messages (a map's pose, for one, which a sender may send only once). Small and few. */
+	static bool MustKeepInbound(const FRammsStreamMessage& Msg)
+	{
+		return Msg.Header.MessageType == ERammsStreamMessageType::MeshBlocks
+			|| Msg.Header.MessageType == ERammsStreamMessageType::MetadataOnly;
+	}
 
 	/** Mark the connection dead after a send failure or stall. */
 	void FailSend(const TCHAR* Why);

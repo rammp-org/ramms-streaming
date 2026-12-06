@@ -146,8 +146,8 @@ private:
 	/** Called by the accept loop when a new client connects. */
 	void OnClientConnected(FSocket* ClientSocket);
 
-	/** Remove dead connections. Called during Tick. */
-	void CleanupDisconnected();
+	/** Remove dead connections, handing back the messages they received and had not dispatched. Called during Tick. */
+	void CleanupDisconnected(TArray<TPair<uint32, FRammsStreamMessage>>& OutLeftover);
 
 	/** Handle subscribe/unsubscribe control messages. */
 	void HandleControlMessage(uint32 ConnectionId,
